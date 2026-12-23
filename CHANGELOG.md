@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.0](https://github.com/chenhunghan/meat-proxy/compare/v0.1.1...v0.2.0) (2026-12-23)
+
+
+### Features
+
+* add mp update and a daily notice of new versions ([06c0110](https://github.com/chenhunghan/meat-proxy/commit/06c0110be563541a539dce03f390e824b8fad9f2))
+* ask who someone is before trusting them, and mp name to set your own name ([810bcf2](https://github.com/chenhunghan/meat-proxy/commit/810bcf25b6efc52d8ca4fc7243da9c34781f1ed0))
+* one line for everyone, and a pop-up when someone wants to connect ([e6b7aca](https://github.com/chenhunghan/meat-proxy/commit/e6b7aca710211c9ad9636dfde8a2d7f8d95e6783))
+
 ## [0.1.1](https://github.com/chenhunghan/meat-proxy/compare/v0.1.0...v0.1.1) (2026-12-23)
 
 
