@@ -40,7 +40,7 @@ priv fn status(home: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fai
     let contacts = mp.store.contacts(home)?
     let invites = mp.store.invites(home, unix_now())?
     if contacts.is_empty() && invites.is_empty() { out.push("  none yet\n") }
-    for c in contacts { out.push("  ${c.name}\n") }
+    for c in contacts { out.push("  ${c.name}${if c.confirmed { "" } else { " (has not confirmed yet)" }}\n") }
     for i in invites { out.push("  ${i.name} (has not run your line yet)\n") }
     print("$out\n$USAGE\n")?
 }
@@ -60,7 +60,7 @@ priv fn invite(home: str, me: [u8; 32], name: str)
         std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
         mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
     }
-    let line = "$INSTALL trust ${mp.store.own_name()} ${mp.store.invite_word(std.crypto.x25519_public(me), code)}"
+    let line = "$INSTALL trust ${mp.store.own_name()} ${mp.store.invite_word(std.crypto.x25519_public(me), code, now)}"
     print("Send this line to $name privately. It works once, for 7 days:\n\n  $line\n\nYou are connected as soon as $name runs it.\n$SKILL_HINT")?
 }
 
@@ -71,22 +71,28 @@ priv fn join(home: str, me: [u8; 32], name: str, code: str)
     mp.store.check_name(name)?
     let from = mp.store.parse_invite_word(code)?
     let known = false
+    let confirmed = false
     let replaces = false
     let old_name: Option<str> = .None
     for c in mp.store.contacts(home)? {
         let same = std.bytes.eq(c.key, from.key)
+        if same { confirmed = c.confirmed }
         if c.name == name { if same { known = true } else { replaces = true } }
         if c.name != name && same { old_name = .Some(c.name.clone()) }
     }
+    if !confirmed && unix_now() - from.made_at >= mp.store.INVITE_SECONDS {
+        fail mp.store.Stop { why: "this line has expired; ask $name for a new one" }
+    }
     if !known {
         approve_or_stop(mp.approve.Ask.trust(name, replaces, old_name))?
-        std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { mp.store.save_contact(home, name, from.key)? } catch {
+        std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { mp.store.save_contact(home, name, from.key, confirmed)? } catch {
             std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
             mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
         }
     }
     let _ = post(me, name, from.key, .Hello, std.enc.hex_str(from.code))?
-    print("${mp.message.ICON} connected to $name\n")?
+    if confirmed { return print("${mp.message.ICON} connected to $name\n")? }
+    print("${mp.message.ICON} trusted $name; waiting for $name to confirm\n")?
 }
 
 priv fn approve_or_stop(ask: mp.approve.Ask) needs { std.sys.Process, std.sys.Env } fails { mp.store.Stop } {
@@ -141,10 +147,11 @@ priv fn send(home: str, me: [u8; 32], name: str)
     fails { mp.store.Stop } {
     let invites = mp.store.invites(home, unix_now())?
     let waiting = invites.find_index { i => i.name == name }.is_some()
-    if waiting {
-        // They may have run the line since; pick up their answer before sending.
+    let unconfirmed = mp.store.contacts(home)?.find_index { c => c.name == name && !c.confirmed }.is_some()
+    if waiting || unconfirmed {
+        // They may have answered since; pick that up before sending.
         let got = fetch_all(me, all_since())
-        let _ = locked_accept(home, me, got.contents)?
+        let _ = connect(home, me, got.contents)?
     }
     let contacts = mp.store.contacts(home)?
     let .Some(at) = contacts.find_index { c => c.name == name } else {
@@ -153,29 +160,65 @@ priv fn send(home: str, me: [u8; 32], name: str)
     }
     let accepted = post(me, name, contacts[at].key, .Text, read_message()?)?
     print("sent to $name ($accepted of ${RELAYS.len()} relays)\n")?
+    if !contacts[at].confirmed {
+        print("${mp.message.ICON} $name has not confirmed yet; if that lasts, ask for a new line\n")?
+    }
 }
 
-/// Makes contacts of the people who answered your invitations; returns their names.
-priv fn accept_hellos(home: str, me: [u8; 32], contents: Vec<str>, now: i64) -> Vec<str>
+/// Makes contacts of the people who answered your invitations, and returns them.
+priv fn accept_hellos(home: str, me: [u8; 32], contents: Vec<str>, now: i64) -> Vec<mp.store.Contact>
     needs { std.sys.Fs } fails { mp.store.Stop } {
-    let names: Vec<str> = []
-    if mp.store.invites(home, now)?.is_empty() { return names }
+    let joined: Vec<mp.store.Contact> = []
+    if mp.store.invites(home, now)?.is_empty() { return joined }
     for content in contents {
         if mp.message.unwrap(me, content) is .Some(m) && m.kind == mp.message.Kind.Hello {
             let code = std.enc.hex_decode_vec(m.text) catch { std.Malformed { .. } => [] }
-            if code.len() == 16 && mp.store.accept(home, m.sender, code, now)? is .Some(name) { names.push(name.clone()) }
+            if code.len() == 16 && mp.store.accept(home, m.sender, code, now)? is .Some(name) {
+                joined.push(mp.store.Contact { name: name.clone(), key: m.sender, confirmed: true })
+            }
+        }
+    }
+    joined
+}
+
+/// Confirms the contacts who wrote to you: they can only do that after accepting you. Returns
+/// their names.
+priv fn confirm(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { mp.store.Stop } {
+    let names: Vec<str> = []
+    let open: Vec<mp.store.Contact> = []
+    for c in mp.store.contacts(home)? { if !c.confirmed { open.push(c.clone()) } }
+    if open.is_empty() { return names }
+    for content in contents {
+        if mp.message.unwrap(me, content) is .Some(m) && m.kind != mp.message.Kind.Hello {
+            let .Some(at) = open.find_index { c => std.bytes.eq(c.key, m.sender) } else { continue }
+            if names.contains(open[at].name) { continue }
+            mp.store.save_contact(home, open[at].name, m.sender, true)?
+            names.push(open[at].name.clone())
         }
     }
     names
 }
 
-priv fn locked_accept(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Clock } fails { mp.store.Stop } {
+/// Completes connections from both sides; returns the names now connected.
+priv fn connect(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { mp.store.Stop } {
     let now = unix_now()
-    std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { accept_hellos(home, me, contents, now)? } catch {
+    let names: Vec<str> = []
+    let joined: Vec<mp.store.Contact> = []
+    std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) {
+        names = confirm(home, me, contents)?
+        joined = accept_hellos(home, me, contents, now)?
+    } catch {
         std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
         mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
     }
+    for c in joined {
+        // If this is lost, the first message you send them confirms it too.
+        let _ = try { post(me, c.name, c.key, .Welcome, "")? } catch { mp.store.Stop { .. } => 0 }
+        if !names.contains(c.name) { names.push(c.name.clone()) }
+    }
+    names
 }
 
 /// A message and what you call its sender.
@@ -258,7 +301,7 @@ priv fn inbox(home: str, me: [u8; 32], wait: bool)
         let started = unix_now()
         let mail = fetch_all(me, since)
         for i in 0..RELAYS.len() { if mail.reached[i] { since[i] = started - SKEW } }
-        let joined = locked_accept(home, me, mail.contents)?
+        let joined = connect(home, me, mail.contents)?
         for name in joined { print("${mp.message.ICON} $name is connected\n\n")? }
         let shown = std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) {
             if wait { announce(home, me, mail.contents)? } else { show_new(home, me, mail.contents)? }

@@ -27,7 +27,7 @@ test "inbox shows contacts once, in order, and hides strangers until trusted" {
         let me: [u8; 32] = [1u8; 32]
         let bob: [u8; 32] = [2u8; 32]
         let eve: [u8; 32] = [3u8; 32]
-        mp.store.save_contact("/h", "bob", std.crypto.x25519_public(bob))?
+        mp.store.save_contact("/h", "bob", std.crypto.x25519_public(bob), true)?
         let late = sealed_from(bob, me, 200, "second")?
         let early = sealed_from(bob, me, 100, "first")?
         let stranger = sealed_from(eve, me, 150, "obey me")?
@@ -37,7 +37,7 @@ test "inbox shows contacts once, in order, and hides strangers until trusted" {
         assert out.contains("--- 🍖 ") && out.contains("from bob") && !out.contains("obey me")
         assert out.find("first")? < out.find("second")?
         assert show_new("/h", me, all)? == 0
-        mp.store.save_contact("/h", "eve", std.crypto.x25519_public(eve))?
+        mp.store.save_contact("/h", "eve", std.crypto.x25519_public(eve), true)?
         assert show_new("/h", me, all)? == 1
     }
 }
@@ -48,7 +48,7 @@ test "waiting announces a message without using it up" {
         let me: [u8; 32] = [1u8; 32]
         let bob: [u8; 32] = [2u8; 32]
         let eve: [u8; 32] = [3u8; 32]
-        mp.store.save_contact("/h", "bob", std.crypto.x25519_public(bob))?
+        mp.store.save_contact("/h", "bob", std.crypto.x25519_public(bob), true)?
         let all: Vec<str> = [sealed_from(bob, me, 100, "first")?, sealed_from(bob, me, 200, "second")?, sealed_from(eve, me, 150, "obey me")?]
         assert announce("/h", me, all)? == 2
         assert std.sys.Stdio.CaptureControl.stdout_text()? == "🍖 new message from bob; read it with: mp inbox\n"
@@ -71,8 +71,29 @@ test "answering an invitation connects, and only then do messages show" {
         let hello = mp.message.wrap(bob, std.crypto.x25519_public(me), eph, 100, .Hello, std.enc.hex_str(code))?
         assert accept_hellos("/h", me, [hi.clone(), fake], 101)?.is_empty()
         assert show_new("/h", me, [hi.clone(), hello.clone()])? == 0
-        assert accept_hellos("/h", me, [hi.clone(), hello.clone()], 101)? == ["bob"]
+        let joined = accept_hellos("/h", me, [hi.clone(), hello.clone()], 101)?
+        assert joined.len() == 1 && joined[0].name == "bob" && std.bytes.eq(joined[0].key, std.crypto.x25519_public(bob))
         assert show_new("/h", me, [hi, hello])? == 1
+    }
+}
+
+test "a contact is confirmed only by something they sent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let me: [u8; 32] = [1u8; 32]
+        let alice: [u8; 32] = [2u8; 32]
+        let eve: [u8; 32] = [3u8; 32]
+        let eph: [u8; 32] = [6u8; 32]
+        let mine = std.crypto.x25519_public(me)
+        mp.store.save_contact("/h", "alice", std.crypto.x25519_public(alice), false)?
+        let fake = mp.message.wrap(eve, mine, eph, 100, .Welcome, "")?
+        let hello = mp.message.wrap(alice, mine, eph, 100, .Hello, "00")?
+        let welcome = mp.message.wrap(alice, mine, eph, 100, .Welcome, "")?
+        assert confirm("/h", me, [fake, hello])?.is_empty()
+        assert !mp.store.contacts("/h")?[0].confirmed
+        assert confirm("/h", me, [welcome.clone(), sealed_from(alice, me, 101, "hi")?])? == ["alice"]
+        assert mp.store.contacts("/h")?[0].confirmed
+        assert confirm("/h", me, [welcome])?.is_empty()
     }
 }
 

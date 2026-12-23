@@ -7,7 +7,9 @@ pub const INVITE_SECONDS: i64 = 7 * 86_400
 /// Something went wrong that the person running `mp` should read.
 pub struct Stop { pub why: str }
 
-pub struct Contact { pub name: str, pub key: [u8; 32] }
+/// `confirmed` is false after you run someone's line, until something they sent shows that their
+/// side accepted you. Their line may have been used before, and only they can tell.
+pub struct Contact { pub name: str, pub key: [u8; 32], pub confirmed: bool }
 
 /// Someone you approved who has not answered yet. Whoever answers with `code` becomes `name`.
 pub struct Invite { pub name: str, pub code: [u8; 16], pub made_at: i64 }
@@ -38,20 +40,23 @@ priv fn unword(text: str, len: u64) -> Vec<u8> fails { Stop } {
     raw
 }
 
-/// The code in the line you send: your public key and the one-time code.
-pub fn invite_word(key: [u8; 32], code: [u8; 16]) -> str {
+/// The code in the line you send: your public key, the one-time code and when it was made.
+pub fn invite_word(key: [u8; 32], code: [u8; 16], made_at: i64) -> str {
     let buf = std.bytes.Bytes.new()
     buf.push_bytes(key)
     buf.push_bytes(code)
+    buf.push_u64_be(made_at.to_u64())
     word(buf)
 }
 
 @derive(Copy)
-pub struct Invitation { pub key: [u8; 32], pub code: [u8; 16] }
+pub struct Invitation { pub key: [u8; 32], pub code: [u8; 16], pub made_at: i64 }
 
 pub fn parse_invite_word(text: str) -> Invitation fails { Stop } {
-    let raw = unword(text, 48)?
-    let out = Invitation { key: [0u8; 32], code: [0u8; 16] }
+    let raw = unword(text, 56)?
+    let made_at: u64 = 0
+    for i in 48..56 { made_at = (made_at << 8) | raw[i].to_u64() }
+    let out = Invitation { key: [0u8; 32], code: [0u8; 16], made_at: made_at.to_i64() }
     for i in 0..32 { out.key[i] = raw[i] }
     for i in 0..16 { out.code[i] = raw[i + 32] }
     out
@@ -149,9 +154,10 @@ pub fn contacts(home: str) -> Vec<Contact> needs { std.sys.Fs } fails { Stop } {
     for line in read_or_empty(std.path.join(home, "contacts"))?.lines() {
         if line.trim().is_empty() { continue }
         let parts = line.trim().split(" ")
-        if parts.len() != 2 { fail Stop { why: "the contacts file has a bad line: $line" } }
+        let confirmed = parts.len() == 2
+        if !confirmed && !(parts.len() == 3 && parts[2] == "unconfirmed") { fail Stop { why: "the contacts file has a bad line: $line" } }
         check_name(parts[0])?
-        out.push(Contact { name: parts[0].clone(), key: parse_key(parts[1])? })
+        out.push(Contact { name: parts[0].clone(), key: parse_key(parts[1])?, confirmed })
     }
     out
 }
@@ -159,13 +165,15 @@ pub fn contacts(home: str) -> Vec<Contact> needs { std.sys.Fs } fails { Stop } {
 /// The file to lock while reading and changing the others.
 pub fn lock_path(home: str) -> str { std.path.join(home, "lock") }
 
+priv fn contact_line(c: Contact) -> str { "${c.name} ${word(c.key)}${if c.confirmed { "" } else { " unconfirmed" }}\n" }
+
 /// Saves a contact, replacing any with the same name or key. Call it holding the lock.
-pub fn save_contact(home: str, name: str, key: [u8; 32]) needs { std.sys.Fs } fails { Stop } {
+pub fn save_contact(home: str, name: str, key: [u8; 32], confirmed: bool) needs { std.sys.Fs } fails { Stop } {
     let text: str = ""
     for c in contacts(home)? {
-        if c.name != name && !std.bytes.eq(c.key, key) { text.push("${c.name} ${word(c.key)}\n") }
+        if c.name != name && !std.bytes.eq(c.key, key) { text.push(contact_line(c)) }
     }
-    text.push("$name ${word(key)}\n")
+    text.push(contact_line(Contact { name: name.clone(), key, confirmed }))
     std.sys.Fs.write_atomic(std.path.join(home, "contacts"), text) catch { e => fail io_stop(e) }
 }
 
@@ -211,7 +219,7 @@ pub fn accept(home: str, key: [u8; 32], code: [u8], now: i64) -> Option<str> nee
         if name.is_none() && std.crypto.ct_eq(i.code, code) { name = .Some(i.name.clone()) } else { left.push(i.clone()) }
     }
     if name is .Some(n) {
-        save_contact(home, n, key)?
+        save_contact(home, n, key, true)?
         write_invites(home, left)?
     }
     name

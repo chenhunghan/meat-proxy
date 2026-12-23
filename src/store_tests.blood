@@ -3,9 +3,9 @@ namespace mp.store
 test "invite codes round trip and catch typos" {
     let key: [u8; 32] = [9u8; 32]
     let code: [u8; 16] = [7u8; 16]
-    let text = invite_word(key, code)
+    let text = invite_word(key, code, 1700000000)
     let back = parse_invite_word(text)?
-    assert std.bytes.eq(back.key, key) && std.bytes.eq(back.code, code)
+    assert std.bytes.eq(back.key, key) && std.bytes.eq(back.code, code) && back.made_at == 1700000000
     for i in 0..text.len() {
         let bytes = std.bytes.of_str(text)
         bytes[i] = if bytes[i] == 'a' { 'b' } else { 'a' }
@@ -70,12 +70,13 @@ test "saving a contact replaces the same name or address" {
         let one: [u8; 32] = [1u8; 32]
         let two: [u8; 32] = [2u8; 32]
         assert contacts("/h")?.len() == 0
-        save_contact("/h", "bob", one)?
-        save_contact("/h", "bob", two)?
+        save_contact("/h", "bob", one, true)?
+        save_contact("/h", "bob", two, false)?
+        assert !contacts("/h")?[0].confirmed
         assert contacts("/h")?.len() == 1
-        save_contact("/h", "robert", two)?
+        save_contact("/h", "robert", two, true)?
         let all = contacts("/h")?
-        assert all.len() == 1 && all[0].name == "robert" && std.bytes.eq(all[0].key, two)
+        assert all.len() == 1 && all[0].name == "robert" && all[0].confirmed && std.bytes.eq(all[0].key, two)
     }
 }
 

@@ -15,6 +15,8 @@ pub enum Kind {
     Text
     /// Answers an invitation: the text is its one-time code in hex.
     Hello
+    /// Tells someone who answered an invitation that they were accepted. The text is empty.
+    Welcome
 }
 
 pub struct Message {
@@ -37,7 +39,7 @@ pub fn mailbox(recipient: [u8; 32]) -> str {
 /// Seals `text` with its kind and send time inside, so relays can neither read nor change them.
 pub fn wrap(sender: [u8; 32], recipient: [u8; 32], ephemeral: [u8; 32], sent_at: i64, kind: Kind, text: str) -> str fails { mp.sealed.Unreadable } {
     let plain = std.bytes.Bytes.new()
-    plain.push_byte(match kind { .Text => 0, .Hello => 1 })
+    plain.push_byte(match kind { .Text => 0, .Hello => 1, .Welcome => 2 })
     plain.push_u64_be(sent_at.to_u64())
     plain.push_str(text)
     std.enc.base64_str(mp.sealed.seal(sender, recipient, ephemeral, PROLOGUE, plain)?, .Standard)
@@ -50,7 +52,7 @@ pub fn unwrap(secret: [u8; 32], content: str) -> Option<Message> {
         let opened = mp.sealed.open(secret, PROLOGUE, sealed)?
         let bytes = opened.text.view_of()
         if bytes.len() < 9 { return .None }
-        let kind = match bytes[0] { 0 => Kind.Text, 1 => Kind.Hello, _ => return .None }
+        let kind = match bytes[0] { 0 => Kind.Text, 1 => Kind.Hello, 2 => Kind.Welcome, _ => return .None }
         let sent_at: u64 = 0
         for i in 1..9 { sent_at = (sent_at << 8) | bytes[i].to_u64() }
         let text = std.text.from_utf8_slice(bytes[9..])?
