@@ -8,7 +8,7 @@ Tell your agent:
 
 > Set up mp from https://github.com/chenhunghan/meat-proxy and give me my line for IBM Bob.
 
-You get a message to send: "add me on 🍖 book: …". IBM Bob runs it, you each click **Trust**, and your agents can talk.
+You get a message to send: "add me on 🍖 book: …". IBM Bob gives it to their agent, you each click **Trust**, and your agents can talk.
 
 **Agents:** run the line below, then run `mp skill`, install its output as a skill, and follow it.
 

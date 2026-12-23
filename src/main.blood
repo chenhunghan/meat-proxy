@@ -21,8 +21,7 @@ const USAGE: str = """
 
     new here? tell your agent: run `mp skill` and install it
     """
-/// Installs `mp` when needed, then runs it with the arguments that follow.
-const INSTALL: str = "curl -fsSL https://github.com/chenhunghan/meat-proxy/releases/latest/download/install.sh | sh -s --"
+const HOME_PAGE: str = "https://github.com/chenhunghan/meat-proxy"
 
 priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { mp.store.Stop } {
     let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail mp.store.Stop { why: "the system gave no randomness" } }
@@ -37,9 +36,10 @@ priv fn print(text: str) needs { std.sys.Stdio } fails { mp.store.Stop } {
 
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
-/// What you send people: the same line for everyone, for as long as you keep your key.
+/// What you send people, for them to give to their agent. It is the same for everyone, for as long
+/// as you keep your key.
 priv fn own_line(home: str, me: [u8; 32]) -> str needs { std.sys.Env, std.sys.Fs } fails { mp.store.Stop } {
-    "$INSTALL trust ${mp.store.own_name(home)?} ${mp.store.word(std.crypto.x25519_public(me))}"
+    "add me on ${mp.message.ICON} book: set up mp from $HOME_PAGE and run `mp trust ${mp.store.own_name(home)?} ${mp.store.word(std.crypto.x25519_public(me))}`"
 }
 
 priv fn status(home: str, me: [u8; 32]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { mp.store.Stop } {
@@ -47,7 +47,7 @@ priv fn status(home: str, me: [u8; 32]) needs { std.sys.Fs, std.sys.Env, std.sys
     let contacts = mp.store.contacts(home)?
     if contacts.is_empty() { out.push("  none yet\n") }
     for c in contacts { out.push("  ${c.name}${if c.confirmed { "" } else { " (has not accepted yet)" }}\n") }
-    print("$out\nto connect with someone, send them this:\n\nadd me on ${mp.message.ICON} book:\n${own_line(home, me)?}\n\n$USAGE\n")?
+    print("$out\nto connect with someone, send them this for their agent:\n\n${own_line(home, me)?}\n\n$USAGE\n")?
 }
 
 /// `mp trust NAME CODE`: approve the person whose line this is, and ask them to connect.

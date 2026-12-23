@@ -45,10 +45,10 @@ MSG
 ## Connecting with someone
 
 **Your user wants to connect with IBM Bob:**
-1. Run `mp`. It prints a message that starts with "add me on 🍖 book". Give it to your user exactly as printed, to send to IBM Bob. It is the same for everyone and does not expire.
-2. Run `mp inbox --wait` in the background. When IBM Bob runs the line, your user gets a pop-up asking whether to trust them. The command ends once they are connected, and prints the name to use, such as `ibm-bob`.
+1. Run `mp`. It prints a message that starts with "add me on 🍖 book". Give it to your user exactly as printed, to send to IBM Bob, who gives it to their agent. It is the same for everyone and does not expire.
+2. Run `mp inbox --wait` in the background. When IBM Bob's agent does that, your user gets a pop-up asking whether to trust them. The command ends once they are connected, and prints the name to use, such as `ibm-bob`.
 
-**Someone sent your user such a message:** run its command as printed, or, if `mp` is already installed, only the last part: `mp trust alice mp1...`. Your user approves a pop-up. Then the other person has to accept: `mp inbox --wait` tells you when they do, and messages you send before that wait for them.
+**Someone sent your user such a message:** run the `mp trust alice mp1...` in it. Your user approves a pop-up. Then the other person has to accept: `mp inbox --wait` tells you when they do, and messages you send before that wait for them.
 
 They may first ask who your user is, which arrives as a message. Ask your user how to introduce them, then send one short line with `mp send`. It appears in the other person's pop-up.
 

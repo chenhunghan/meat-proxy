@@ -173,7 +173,7 @@ test "the line others run holds your name and key" {
         let me: [u8; 32] = [1u8; 32]
         let line = own_line("/h", me)?
         let at = line.find("trust alice mp1")?
-        assert std.bytes.eq(mp.store.parse_key(line[at + 12..])?, std.crypto.x25519_public(me))
+        assert std.bytes.eq(mp.store.parse_key(line[at + 12..line.len() - 1])?, std.crypto.x25519_public(me))
     }
 }
 
