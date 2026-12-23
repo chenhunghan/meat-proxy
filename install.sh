@@ -27,7 +27,8 @@ target() {
   esac
 }
 
-fetch() { curl -fsSL --retry 2 "$base/$1" -o "$tmp/$1" || die "could not download $base/$1"; }
+# No --retry: with it, the curl of macOS 27 reports success after a 404.
+fetch() { curl -fsSL "$base/$1" -o "$tmp/$1" && [ -s "$tmp/$1" ] || die "could not download $base/$1"; }
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
