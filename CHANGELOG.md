@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/chenhunghan/meat-proxy/compare/v0.3.0...v0.3.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* stop the installer when a download fails ([a93ac4b](https://github.com/chenhunghan/meat-proxy/commit/a93ac4bdbf1a2f295feedce0edd9b5fb5327f991))
+
 ## [0.3.0](https://github.com/chenhunghan/meat-proxy/compare/v0.2.0...v0.3.0) (2026-12-23)
 
 

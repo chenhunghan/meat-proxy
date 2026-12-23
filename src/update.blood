@@ -2,7 +2,7 @@
 namespace mp.update
 
 /// This release. release-please rewrites it together with the version in package.blood.
-const VERSION: str = "0.3.0" // x-release-please-version
+const VERSION: str = "0.3.1" // x-release-please-version
 const RELEASES: str = "https://github.com/chenhunghan/meat-proxy/releases"
 const DAY: i64 = 86_400
 
