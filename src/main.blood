@@ -13,7 +13,7 @@ const USAGE: str = """
     usage:
       mp trust NAME [CODE]     connect with someone, after you approve a pop-up
       mp send NAME < FILE      send a markdown message
-      mp inbox [--wait]        print new messages; --wait blocks until one arrives
+      mp inbox [--wait]        print new messages; --wait only blocks until there are some
       mp skill                 print the skill that teaches agents to use mp
 
     new here? tell your agent: run `mp skill` and install it
@@ -178,25 +178,33 @@ priv fn locked_accept(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<str>
     }
 }
 
-/// Prints messages from contacts not shown before; returns how many.
-priv fn show_new(home: str, me: [u8; 32], contents: Vec<str>) -> u64
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { mp.store.Stop } {
+/// A message and what you call its sender.
+priv struct Unread { name: str, message: mp.message.Message }
+
+/// Messages from contacts not shown before, oldest first.
+priv fn unread(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<Unread> needs { std.sys.Fs } fails { mp.store.Stop } {
     let contacts = mp.store.contacts(home)?
     let seen = mp.store.seen(home)?
-    let fresh: Vec<mp.message.Message> = []
+    let fresh: Vec<Unread> = []
     for content in contents {
         if mp.message.unwrap(me, content) is .Some(m) && m.kind == mp.message.Kind.Text {
             // Strangers stay unseen, so their messages appear if you trust them later.
-            let known = contacts.find_index { c => std.bytes.eq(c.key, m.sender) }
-            if known.is_some() && seen.insert(m.id.clone()) { fresh.push(m.clone()) }
+            let .Some(at) = contacts.find_index { c => std.bytes.eq(c.key, m.sender) } else { continue }
+            if seen.insert(m.id.clone()) { fresh.push(Unread { name: contacts[at].name.clone(), message: m.clone() }) }
         }
     }
-    fresh.sort_by { a, b => a.sent_at.cmp(b.sent_at) }
-    for m in fresh {
-        let .Some(at) = contacts.find_index { c => std.bytes.eq(c.key, m.sender) } else { continue }
+    fresh.sort_by { a, b => a.message.sent_at.cmp(b.message.sent_at) }
+    fresh
+}
+
+/// Prints unread messages and marks them read; returns how many.
+priv fn show_new(home: str, me: [u8; 32], contents: Vec<str>) -> u64
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { mp.store.Stop } {
+    let fresh = unread(home, me, contents)?
+    for u in fresh {
         let nonce = std.enc.hex_str(random32()?[0..8])
-        print("${mp.message.render(m, contacts[at].name, nonce)}\n")?
-        mp.store.mark_seen(home, "${m.id}\n")?
+        print("${mp.message.render(u.message, u.name, nonce)}\n")?
+        mp.store.mark_seen(home, "${u.message.id}\n")?
     }
     fresh.len()
 }
@@ -204,6 +212,16 @@ priv fn show_new(home: str, me: [u8; 32], contents: Vec<str>) -> u64
 priv struct Fetched { contents: Vec<str>, error: str }
 
 priv struct Mail { contents: Vec<str>, reached: Vec<bool>, errors: str }
+
+/// Says who wrote, leaving the messages unread: a waiter can outlive the agent that started it,
+/// and must not use up messages nobody will see. Returns how many are unread.
+priv fn announce(home: str, me: [u8; 32], contents: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { mp.store.Stop } {
+    let fresh = unread(home, me, contents)?
+    let names: Vec<str> = []
+    for u in fresh { if !names.contains(u.name) { names.push(u.name.clone()) } }
+    for name in names { print("${mp.message.ICON} new message from $name; read it with: mp inbox\n")? }
+    fresh.len()
+}
 
 /// Per relay, the oldest message worth reading.
 priv fn all_since() -> Vec<i64> needs { std.sys.Clock } {
@@ -242,7 +260,9 @@ priv fn inbox(home: str, me: [u8; 32], wait: bool)
         for i in 0..RELAYS.len() { if mail.reached[i] { since[i] = started - SKEW } }
         let joined = locked_accept(home, me, mail.contents)?
         for name in joined { print("${mp.message.ICON} $name is connected\n\n")? }
-        let shown = std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { show_new(home, me, mail.contents)? } catch {
+        let shown = std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) {
+            if wait { announce(home, me, mail.contents)? } else { show_new(home, me, mail.contents)? }
+        } catch {
             std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
             mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
         }

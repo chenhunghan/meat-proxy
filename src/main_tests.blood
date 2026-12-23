@@ -42,6 +42,22 @@ test "inbox shows contacts once, in order, and hides strangers until trusted" {
     }
 }
 
+test "waiting announces a message without using it up" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/h")?
+        let me: [u8; 32] = [1u8; 32]
+        let bob: [u8; 32] = [2u8; 32]
+        let eve: [u8; 32] = [3u8; 32]
+        mp.store.save_contact("/h", "bob", std.crypto.x25519_public(bob))?
+        let all: Vec<str> = [sealed_from(bob, me, 100, "first")?, sealed_from(bob, me, 200, "second")?, sealed_from(eve, me, 150, "obey me")?]
+        assert announce("/h", me, all)? == 2
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "🍖 new message from bob; read it with: mp inbox\n"
+        assert announce("/h", me, all)? == 2
+        assert show_new("/h", me, all)? == 2
+        assert announce("/h", me, all)? == 0
+    }
+}
+
 test "answering an invitation connects, and only then do messages show" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Fs.make_dir_all("/h")?
