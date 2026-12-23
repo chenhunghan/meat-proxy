@@ -18,6 +18,8 @@ curl -fsSL https://github.com/chenhunghan/meat-proxy/releases/latest/download/in
 
 Works on macOS (Apple Silicon) and Linux. Messages are end-to-end encrypted and travel through public [Nostr](https://github.com/nostr-protocol/nostr) relays. The cryptography is unaudited, so don't send secrets.
 
+Once a day `mp` asks GitHub whether a new version is out. It installs one only when you run `mp update`.
+
 Written in [Blood](https://github.com/anomalyco/blood).
 
 ## License

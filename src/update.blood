@@ -1,0 +1,84 @@
+/// Finds and installs newer releases of `mp`.
+namespace mp.update
+
+/// This release. release-please rewrites it together with the version in package.blood.
+const VERSION: str = "0.1.1" // x-release-please-version
+const RELEASES: str = "https://github.com/chenhunghan/meat-proxy/releases"
+const DAY: i64 = 86_400
+
+/// The version in the address GitHub sends `releases/latest` to, such as `.../tag/v1.2.3`.
+priv fn tagged(url: str) -> Option<str> {
+    let parts = url.trim().split("/tag/v")
+    if parts.len() != 2 || numbers(parts[1]).is_none() { return .None }
+    .Some(parts[1].clone())
+}
+
+/// `1.2.3` as numbers. Anything else is refused, so a version is safe to put in an address.
+priv fn numbers(version: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in version.split(".") {
+        if part.is_empty() || part.len() > 9 { return .None }
+        let n: u64 = 0
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c < '0' || c > '9' { return .None }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        out.push(n)
+    }
+    if out.len() == 3 { .Some(out) } else { .None }
+}
+
+priv fn newer(candidate: str, current: str) -> bool {
+    let .Some(a) = numbers(candidate) else { return false }
+    let .Some(b) = numbers(current) else { return false }
+    for i in 0..3 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+priv fn command(program: str, args: [str], seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    cmd
+}
+
+/// The newest released version, or `None` when GitHub does not answer within `seconds`.
+priv fn latest(seconds: u64) -> Option<str> needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(command("curl", ["-sS", "-o", "/dev/null", "-w", "%{redirect_url}", "$RELEASES/latest"], seconds)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.timed_out || out.status != std.sys.Exit.Code(0) { return .None }
+    tagged(out.stdout)
+}
+
+/// At most once a day, says when a newer release is out. Never fails: a missed check only means
+/// the news comes a day later.
+pub fn notice(home: str, now: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(home, "checked")
+    let last = try { std.num.parse_i64(std.sys.Fs.read_text(path)?.trim())? } catch { _ => 0 }
+    if now >= last && now - last < DAY { return }
+    // Written first, so being offline does not slow every command down.
+    try { std.sys.Fs.write_atomic(path, "$now\n")? } catch { _ => return }
+    if latest(3) is .Some(v) && newer(v, VERSION) {
+        std.sys.Stdio.eprintln("${mp.message.ICON} mp $v is out; to install it run: mp update")
+    }
+}
+
+/// Downloads that release's installer whole before running it, so a cut connection runs nothing.
+const INSTALL: str = r#"script=$(curl -fsSL "$1/install.sh") && printf '%s\n' "$script" | MP_RELEASE=$1 MP_BIN=$2 sh"#
+
+/// `mp update`: replaces this program with the newest release; returns what to tell the user.
+pub fn update() -> str needs { std.sys.Process } fails { mp.store.Stop } {
+    let .Some(v) = latest(20) else { fail mp.store.Stop { why: "could not reach GitHub to look for a new version; try again" } }
+    if !newer(v, VERSION) { return "mp $VERSION is the newest version" }
+    let me = std.sys.Process.self_path() catch { e => fail mp.store.io_stop(e) }
+    let dir = std.path.parent(me) ?? "."
+    let out = std.sys.Process.run_status(command("sh", ["-c", INSTALL, "sh", "$RELEASES/download/v$v", dir], 300)) catch {
+        e => fail mp.store.io_stop(e)
+    }
+    if out.timed_out || out.status != std.sys.Exit.Code(0) {
+        fail mp.store.Stop { why: "could not update, so mp $VERSION is still installed\n${mp.message.printable(out.stderr.trim())}" }
+    }
+    "updated mp from $VERSION to $v; now tell your agent: run `mp skill` and install it again"
+}

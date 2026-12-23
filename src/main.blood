@@ -15,6 +15,7 @@ const USAGE: str = """
       mp send NAME < FILE      send a markdown message
       mp inbox [--wait]        print new messages; --wait only blocks until there are some
       mp skill                 print the skill that teaches agents to use mp
+      mp update                install the newest version
 
     new here? tell your agent: run `mp skill` and install it
     """
@@ -336,12 +337,17 @@ pub fn main() -> u8 {
                 "" => true
                 "trust" => args.len() == 2 || args.len() == 3
                 "send" => args.len() == 2
+                "update" => args.len() == 1
                 "inbox" => args.len() == 1 || (args.len() == 2 && args[1] == "--wait")
                 _ => false
             }
             if !usage_ok {
                 std.sys.Stdio.eprintln(USAGE)
                 return 2
+            }
+            if command == "update" && args.len() == 1 {
+                print("${mp.message.ICON} ${mp.update.update()?}\n")?
+                return 0
             }
             let home = mp.store.open_home()?
             let me = mp.store.secret_key(home)?
@@ -351,6 +357,7 @@ pub fn main() -> u8 {
                 "inbox" => inbox(home, me, args.len() == 2)?
                 _ => status(home)?
             }
+            mp.update.notice(home, unix_now())
             0
         } catch {
             mp.store.Stop { why } => {

@@ -1,0 +1,23 @@
+namespace mp.update
+
+test "the newest version is read from the address GitHub sends us to" {
+    assert tagged("https://github.com/a/b/releases/tag/v1.20.3") == Option<str>.Some("1.20.3")
+    for bad in ["", "https://github.com/a/b/releases", "https://x/tag/v1.2", "https://x/tag/v1.2.3-rc1", "https://x/tag/v1.2.3/../..", "https://x/tag/v1.2.$(id)", "https://x/tag/v1..3"] {
+        assert tagged(bad).is_none()
+    }
+}
+
+test "only a higher version counts as newer" {
+    assert newer("0.1.10", "0.1.9") && newer("0.2.0", "0.1.9") && newer("1.0.0", "0.9.9")
+    assert !newer("0.1.1", "0.1.1") && !newer("0.1.1", "0.1.2") && !newer("junk", "0.1.1")
+    assert numbers(VERSION).is_some()
+}
+
+test "the daily check waits a day" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/checked", "1000\n")?
+        notice("/h", 1000 + DAY - 1)
+        assert std.sys.Fs.read_text("/h/checked")? == "1000\n"
+    }
+}

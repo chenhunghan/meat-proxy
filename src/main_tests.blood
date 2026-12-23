@@ -99,5 +99,5 @@ test "a contact is confirmed only by something they sent" {
 
 test "the skill names every command" {
     assert SKILL.starts_with("---\nname: mp\n")
-    for c in ["mp trust ", "mp send ", "mp inbox", "mp inbox --wait"] { assert SKILL.contains(c) }
+    for c in ["mp trust ", "mp send ", "mp inbox", "mp inbox --wait", "mp update"] { assert SKILL.contains(c) }
 }

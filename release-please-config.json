@@ -6,5 +6,5 @@
   "include-component-in-tag": false,
   "draft": true,
   "force-tag-creation": true,
-  "packages": { ".": { "extra-files": ["package.blood"] } }
+  "packages": { ".": { "extra-files": ["package.blood", "src/update.blood"] } }
 }
