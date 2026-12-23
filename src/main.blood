@@ -86,7 +86,7 @@ priv fn join(home: str, me: [u8; 32], name: str, code: str)
         }
     }
     let _ = post(me, name, from.key, .Hello, std.enc.hex_str(from.code))?
-    print("connected to $name\n$SKILL_HINT")?
+    print("${mp.message.ICON} connected to $name\n")?
 }
 
 priv fn approve_or_stop(ask: mp.approve.Ask) needs { std.sys.Process, std.sys.Env } fails { mp.store.Stop } {

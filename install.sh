@@ -54,12 +54,15 @@ main() {
   trap - EXIT
 
   printf '🍖 installed %s\n' "$bin/mp"
+  mp=mp
   case ":$PATH:" in
     *":$bin:"*) ;;
-    *) printf '🍖 add it to your PATH: export PATH="%s:$PATH"\n' "$bin" ;;
+    *)
+      mp=$bin/mp
+      printf '🍖 add it to your PATH: export PATH="%s:$PATH"\n' "$bin" ;;
   esac
-  if [ $# -gt 0 ]; then exec "$bin/mp" "$@"; fi
-  printf '🍖 now tell your agent: run `mp skill` and install it\n'
+  if [ $# -gt 0 ]; then "$bin/mp" "$@"; fi
+  printf '🍖 now tell your agent: run `%s skill` and install it\n' "$mp"
 }
 
 main "$@"
