@@ -43,8 +43,13 @@ pub fn parse_key(text: str) -> [u8; 32] fails { Stop } {
     key
 }
 
-/// Your login name as a contact name, to suggest to the other person.
-pub fn own_name() -> str needs { std.sys.Env } {
+/// What you suggest others call you: the name you set, or else your login name.
+pub fn own_name(home: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let set = read_or_empty(std.path.join(home, "name"))?.trim()
+    if !set.is_empty() {
+        check_name(set)?
+        return set.clone()
+    }
     let login = match std.sys.Env.var("USER") {
         .Some(v) => v.clone()
         .None => match std.sys.Env.var("USERNAME") { .Some(v) => v.clone(), .None => "" }
@@ -60,6 +65,11 @@ pub fn own_name() -> str needs { std.sys.Env } {
         } else { gap = true }
     }
     if name.is_empty() { "friend" } else { name.to_str() ?? "friend" }
+}
+
+pub fn set_own_name(home: str, name: str) needs { std.sys.Fs } fails { Stop } {
+    check_name(name)?
+    std.sys.Fs.write_atomic(std.path.join(home, "name"), "$name\n") catch { e => fail io_stop(e) }
 }
 
 /// Names go into file lines, prompts and shell commands, so they stay plain.
@@ -173,6 +183,23 @@ pub fn free_name(contacts: Vec<Contact>, wanted: str) -> str {
 pub fn declined(home: str) -> Set<str> needs { std.sys.Fs } fails { Stop } { lines(home, "declined")? }
 
 pub fn decline(home: str, key: [u8; 32]) needs { std.sys.Fs } fails { Stop } { append(home, "declined", "${word(key)}\n")? }
+
+/// Someone you asked who they are. `heard` is when their newest message before that was sent, by
+/// their clock, so only something newer counts as the answer.
+pub struct Questioned { pub key: [u8; 32], pub name: str, pub heard: i64 }
+
+pub fn questioned(home: str) -> Vec<Questioned> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<Questioned> = []
+    for line in read_or_empty(std.path.join(home, "questioned"))?.lines() {
+        let parts = line.split(" ")
+        if parts.len() != 3 { continue }
+        let heard = try { std.num.parse_i64(parts[2])? } catch { _ => continue }
+        out.push(Questioned { key: parse_key(parts[0])?, name: parts[1].clone(), heard })
+    }
+    out
+}
+
+pub fn question(home: str, q: Questioned) needs { std.sys.Fs } fails { Stop } { append(home, "questioned", "${word(q.key)} ${q.name} ${q.heard}\n")? }
 
 priv fn lines(home: str, file: str) -> Set<str> needs { std.sys.Fs } fails { Stop } {
     let out: Set<str> = Set.new()

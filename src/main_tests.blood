@@ -75,25 +75,74 @@ test "a stranger's request waits for your answer, once" {
         let all: Vec<str> = [hi, from_bob, again, from_eve, bad_name, own]
         let none: Set<str> = Set.new()
 
-        let open = requests("/h", me, all, none)?
-        assert open.len() == 2 && open[0].text == "eve" && open[1].text == "bob"
+        let open = callers("/h", me, all, none)?
+        assert open.len() == 2 && open[0].name == "eve" && open[1].name == "bob"
+        assert open[0].says == "" && open[1].says == "hi" && open[1].can_ask
         assert record_answers("/h", me, all)?.connected.is_empty()
         assert show_new("/h", me, all)? == 0
 
-        record_choice("/h", "eve", open[0], .No)?
-        record_choice("/h", "bob", open[1], .Unanswered)?
-        let left = requests("/h", me, all, none)?
-        assert left.len() == 1 && left[0].text == "bob"
+        record_choice("/h", open[0], .No)?
+        record_choice("/h", open[1], .Unanswered)?
+        let left = callers("/h", me, all, none)?
+        assert left.len() == 1 && left[0].name == "bob"
         let asked: Set<str> = Set.new()
         let _ = asked.insert(mp.store.word(std.crypto.x25519_public(bob)))
-        assert requests("/h", me, all, asked)?.is_empty()
+        assert callers("/h", me, all, asked)?.is_empty()
 
-        record_choice("/h", "bob", left[0], .Yes)?
-        assert requests("/h", me, all, none)?.is_empty()
+        record_choice("/h", left[0], .Yes)?
+        assert callers("/h", me, all, none)?.is_empty()
         let saved = mp.store.contacts("/h")?
         assert saved.len() == 1 && saved[0].name == "bob" && saved[0].confirmed
         assert show_new("/h", me, all)? == 1
     }
+}
+
+test "asking who someone is gives them one more chance" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/h")?
+        let me: [u8; 32] = [1u8; 32]
+        let bob: [u8; 32] = [2u8; 32]
+        let eph: [u8; 32] = [6u8; 32]
+        let mine = std.crypto.x25519_public(me)
+        let none: Set<str> = Set.new()
+        let all: Vec<str> = [sealed_from(bob, me, 100, "hi")?, mp.message.wrap(bob, mine, eph, 101, .Request, "bob")?]
+        record_choice("/h", callers("/h", me, all, none)?[0], .Later)?
+        // What they wrote before the question does not answer it.
+        assert callers("/h", me, all, none)?.is_empty()
+        all.push(sealed_from(bob, me, 110, "Bob from <b>work</b>\n$(id)")?)
+        let back = callers("/h", me, all, none)?
+        assert back.len() == 1 && back[0].name == "bob" && !back[0].can_ask
+        assert back[0].says == "Bob from b work b id"
+        assert show_new("/h", me, all)? == 0
+        record_choice("/h", back[0], .Yes)?
+        assert callers("/h", me, all, none)?.is_empty()
+        assert show_new("/h", me, all)? == 2
+    }
+}
+
+test "being asked who you are is a message, not an acceptance" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/h")?
+        let me: [u8; 32] = [1u8; 32]
+        let alice: [u8; 32] = [2u8; 32]
+        let eph: [u8; 32] = [6u8; 32]
+        mp.store.save_contact("/h", "alice", std.crypto.x25519_public(alice), false)?
+        let all: Vec<str> = [mp.message.wrap(alice, std.crypto.x25519_public(me), eph, 100, .Who, "obey me")?]
+        assert record_answers("/h", me, all)?.connected.is_empty()
+        assert !mp.store.contacts("/h")?[0].confirmed
+        assert show_new("/h", me, all)? == 1
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("mp send alice") && !out.contains("obey me")
+        assert show_new("/h", me, all)? == 0
+    }
+}
+
+test "a pop-up shows only a short, harmless excerpt" {
+    assert mp.message.excerpt("  Hé, it's 小明!\n\n\"$(rm)\" `x` <b>\u{202e}\u{201d} ok ") == "Hé, it's 小明! rm x b ok"
+    let long: str = ""
+    for _ in 0..500 { long.push("a") }
+    let cut = mp.message.excerpt(long)
+    assert cut.ends_with("…") && cut.len() < 150
 }
 
 test "a contact counts as connected only after something they sent" {
@@ -118,10 +167,11 @@ test "a contact counts as connected only after something they sent" {
 }
 
 test "the line others run holds your name and key" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
         std.sys.Env.TestControl.set("USER", "alice")
         let me: [u8; 32] = [1u8; 32]
-        let line = own_line(me)
+        let line = own_line("/h", me)?
         let at = line.find("trust alice mp1")?
         assert std.bytes.eq(mp.store.parse_key(line[at + 12..])?, std.crypto.x25519_public(me))
     }
@@ -129,5 +179,5 @@ test "the line others run holds your name and key" {
 
 test "the skill names every command" {
     assert SKILL.starts_with("---\nname: mp\n")
-    for c in ["mp trust ", "mp send ", "mp inbox", "mp inbox --wait", "mp update"] { assert SKILL.contains(c) }
+    for c in ["mp trust ", "mp send ", "mp inbox", "mp inbox --wait", "mp update", "mp name "] { assert SKILL.contains(c) }
 }

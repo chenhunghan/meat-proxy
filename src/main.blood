@@ -15,6 +15,7 @@ const USAGE: str = """
       mp trust NAME CODE       add the person whose line this is
       mp send NAME < FILE      send a markdown message
       mp inbox [--wait]        print new messages; --wait only blocks until there are some
+      mp name NAME             set the name others see when you connect
       mp skill                 print the skill that teaches agents to use mp
       mp update                install the newest version
 
@@ -37,8 +38,8 @@ priv fn print(text: str) needs { std.sys.Stdio } fails { mp.store.Stop } {
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
 /// What you send people: the same line for everyone, for as long as you keep your key.
-priv fn own_line(me: [u8; 32]) -> str needs { std.sys.Env } {
-    "$INSTALL trust ${mp.store.own_name()} ${mp.store.word(std.crypto.x25519_public(me))}"
+priv fn own_line(home: str, me: [u8; 32]) -> str needs { std.sys.Env, std.sys.Fs } fails { mp.store.Stop } {
+    "$INSTALL trust ${mp.store.own_name(home)?} ${mp.store.word(std.crypto.x25519_public(me))}"
 }
 
 priv fn status(home: str, me: [u8; 32]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { mp.store.Stop } {
@@ -46,7 +47,7 @@ priv fn status(home: str, me: [u8; 32]) needs { std.sys.Fs, std.sys.Env, std.sys
     let contacts = mp.store.contacts(home)?
     if contacts.is_empty() { out.push("  none yet\n") }
     for c in contacts { out.push("  ${c.name}${if c.confirmed { "" } else { " (has not accepted yet)" }}\n") }
-    print("$out\nto connect with someone, send them this:\n\nadd me on ${mp.message.ICON} book:\n${own_line(me)}\n\n$USAGE\n")?
+    print("$out\nto connect with someone, send them this:\n\nadd me on ${mp.message.ICON} book:\n${own_line(home, me)?}\n\n$USAGE\n")?
 }
 
 /// `mp trust NAME CODE`: approve the person whose line this is, and ask them to connect.
@@ -73,7 +74,7 @@ priv fn trust(home: str, me: [u8; 32], name: str, code: str)
             mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
         }
     }
-    let _ = post(me, name, key, .Request, mp.store.own_name())?
+    let _ = post(me, name, key, .Request, mp.store.own_name(home)?)?
     if confirmed { return print("${mp.message.ICON} connected to $name\n")? }
     print("${mp.message.ICON} asked $name to connect; waiting for $name to accept\n")?
 }
@@ -139,7 +140,7 @@ priv fn send(home: str, me: [u8; 32], name: str)
     let accepted = post(me, name, contacts[at].key, .Text, read_message()?)?
     print("sent to $name ($accepted of ${RELAYS.len()} relays)\n")?
     if !contacts[at].confirmed {
-        print("${mp.message.ICON} $name has not accepted yet, and sees this once they do\n")?
+        print("${mp.message.ICON} $name has not accepted yet, but may see the start of this when deciding\n")?
     }
 }
 
@@ -170,6 +171,7 @@ priv fn record_answers(home: str, me: [u8; 32], contents: Vec<str>) -> Changes n
     for content in contents {
         let .Some(m) = mp.message.unwrap(me, content) else { continue }
         let .Some(at) = contacts.find_index { c => std.bytes.eq(c.key, m.sender) } else { continue }
+        if m.kind == mp.message.Kind.Who { continue }
         let name = contacts[at].name.clone()
         if !contacts[at].confirmed && !out.connected.contains(name) {
             mp.store.save_contact(home, name, m.sender, true)?
@@ -189,23 +191,59 @@ priv fn welcome(me: [u8; 32], to: mp.store.Contact)
     let _ = try { post(me, to.name, to.key, .Welcome, "")? } catch { mp.store.Stop { .. } => 0 }
 }
 
-/// Requests from strangers that you have neither answered nor been asked about by this process,
-/// oldest first and one per person.
-priv fn requests(home: str, me: [u8; 32], contents: Vec<str>, asked: Set<str>) -> Vec<mp.message.Message> needs { std.sys.Fs } fails { mp.store.Stop } {
+/// Someone who wants to connect, as the pop-up shows them.
+priv struct Caller {
+    key: [u8; 32]
+    name: str
+    /// What they wrote so far, newest last, cut down for the pop-up. Your agent never sees this.
+    says: str
+    /// When that was sent, by their clock.
+    heard: i64
+    /// Their requests, to remember once you decide.
+    ids: str
+    /// Whether you may still ask who they are.
+    can_ask: bool
+}
+
+/// Strangers waiting for your decision, except those this process already asked you about: people
+/// with a new request, and people who answered when you asked who they are.
+priv fn callers(home: str, me: [u8; 32], contents: Vec<str>, asked: Set<str>) -> Vec<Caller> needs { std.sys.Fs } fails { mp.store.Stop } {
     let contacts = mp.store.contacts(home)?
     let skip = mp.store.declined(home)?
     let seen = mp.store.seen(home)?
+    let questioned = mp.store.questioned(home)?
     let own = std.crypto.x25519_public(me)
-    let out: Vec<mp.message.Message> = []
+    let letters: Vec<mp.message.Message> = []
     for content in contents {
         let .Some(m) = mp.message.unwrap(me, content) else { continue }
-        if m.kind != mp.message.Kind.Request || seen.contains(m.id) || std.bytes.eq(m.sender, own) { continue }
-        if contacts.any({ c => std.bytes.eq(c.key, m.sender) }) { continue }
-        if (try mp.store.check_name(m.text)).is_err() { continue }
         let who = mp.store.word(m.sender)
-        if !asked.contains(who) && skip.insert(who) { out.push(m.clone()) }
+        if std.bytes.eq(m.sender, own) || skip.contains(who) || asked.contains(who) { continue }
+        if !contacts.any({ c => std.bytes.eq(c.key, m.sender) }) { letters.push(m.clone()) }
     }
-    out.sort_by { a, b => a.sent_at.cmp(b.sent_at) }
+    letters.sort_by { a, b => a.sent_at.cmp(b.sent_at) }
+
+    let out: Vec<Caller> = []
+    for m in letters {
+        if m.kind != mp.message.Kind.Request || seen.contains(m.id) || (try mp.store.check_name(m.text)).is_err() { continue }
+        let again = out.find_index { c => std.bytes.eq(c.key, m.sender) }
+        if again is .Some(at) { out[at].ids.push("${m.id}\n"); continue }
+        out.push(Caller { key: m.sender, name: m.text.clone(), says: "", heard: 0, ids: "${m.id}\n", can_ask: !questioned.any({ q => std.bytes.eq(q.key, m.sender) }) })
+    }
+    for q in questioned {
+        let answered = letters.any({ m => m.kind == mp.message.Kind.Text && m.sent_at > q.heard && std.bytes.eq(m.sender, q.key) })
+        if answered && !out.any({ c => std.bytes.eq(c.key, q.key) }) {
+            out.push(Caller { key: q.key, name: q.name.clone(), says: "", heard: 0, ids: "", can_ask: false })
+        }
+    }
+    for i in 0..out.len() {
+        for m in letters {
+            if m.kind == mp.message.Kind.Text && std.bytes.eq(m.sender, out[i].key) {
+                out[i].says = mp.message.excerpt(m.text)
+                out[i].heard = m.sent_at
+            }
+        }
+        out[i].name = mp.store.free_name(contacts, out[i].name)
+    }
     out
 }
 
@@ -215,22 +253,28 @@ priv fn ask_requests(home: str, me: [u8; 32], contents: Vec<str>, mut asked: Set
     fails { mp.store.Stop } {
     let names: Vec<str> = []
     loop {
-        let waiting = requests(home, me, contents, asked)?
+        let waiting = callers(home, me, contents, asked)?
         if waiting.is_empty() { return names }
-        let m = waiting[0].clone()
-        let name = mp.store.free_name(mp.store.contacts(home)?, m.text)
-        let _ = asked.insert(mp.store.word(m.sender))
-        let answer = mp.approve.answer(mp.approve.Ask.request(name))
-        std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { record_choice(home, name, m, answer)? } catch {
+        let c = waiting[0].clone()
+        let name = c.name.clone()
+        let _ = asked.insert(mp.store.word(c.key))
+        let answer = mp.approve.answer(mp.approve.Ask.request(name, c.says, c.can_ask))
+        // Sent before it is recorded, so a question that fails to go out is asked again.
+        if answer is .Later { let _ = post(me, name, c.key, .Who, "")? }
+        std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { record_choice(home, c, answer)? } catch {
             std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
             mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
         }
         match answer {
             .Yes => {
-                welcome(me, mp.store.Contact { name: name.clone(), key: m.sender, confirmed: true })
+                welcome(me, mp.store.Contact { name: name.clone(), key: c.key, confirmed: true })
                 names.push(name)
             }
             .No => print("${mp.message.ICON} declined $name\n")?
+            .Later => {
+                let _ = asked.remove(mp.store.word(c.key))
+                print("${mp.message.ICON} asked $name who they are; a pop-up shows the answer when it comes\n")?
+            }
             .Unanswered => {
                 print("${mp.message.ICON} $name wants to connect, but nobody answered the pop-up; mp inbox asks again\n")?
                 return names
@@ -243,14 +287,15 @@ priv fn ask_requests(home: str, me: [u8; 32], contents: Vec<str>, mut asked: Set
     }
 }
 
-/// Remembers a yes or a no, so nobody is asked about twice.
-priv fn record_choice(home: str, name: str, m: mp.message.Message, answer: mp.approve.Answer) needs { std.sys.Fs } fails { mp.store.Stop } {
+/// Remembers what you chose, so nobody is asked about twice for the same thing.
+priv fn record_choice(home: str, c: Caller, answer: mp.approve.Answer) needs { std.sys.Fs } fails { mp.store.Stop } {
     match answer {
-        .Yes => mp.store.save_contact(home, name, m.sender, true)?
-        .No => mp.store.decline(home, m.sender)?
+        .Yes => mp.store.save_contact(home, c.name, c.key, true)?
+        .No => mp.store.decline(home, c.key)?
+        .Later => mp.store.question(home, mp.store.Questioned { key: c.key, name: c.name.clone(), heard: c.heard })?
         _ => return
     }
-    mp.store.mark_seen(home, "${m.id}\n")?
+    if !c.ids.is_empty() { mp.store.mark_seen(home, c.ids)? }
 }
 
 /// Shows new messages, or only announces them when waiting; returns how many.
@@ -268,7 +313,7 @@ priv fn deliver(home: str, me: [u8; 32], contents: Vec<str>, wait: bool) -> u64
 priv fn ask_once(home: str, me: [u8; 32], contents: Vec<str>, mut asked: Set<str>) -> Vec<str>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
     fails { mp.store.Stop } {
-    if requests(home, me, contents, asked)?.is_empty() { return [] }
+    if callers(home, me, contents, asked)?.is_empty() { return [] }
     std.sys.Fs.with_lock(std.path.join(home, "asking"), .ExclusiveNonBlocking) { ask_requests(home, me, contents, mut asked)? } catch {
         std.sys.IoError { kind, path } => {
             if !(kind is .WouldBlock) { fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() }) }
@@ -276,6 +321,11 @@ priv fn ask_once(home: str, me: [u8; 32], contents: Vec<str>, mut asked: Set<str
         }
         mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
     }
+}
+
+/// How a contact's question who you are reads to your agent.
+priv fn who_text(name: str) -> str {
+    "$name got your request to connect and wants to know who you are before accepting.\nAsk your user how to introduce them, then send one short line with: mp send $name\n"
 }
 
 /// A message and what you call its sender.
@@ -287,10 +337,14 @@ priv fn unread(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<Unread> needs
     let seen = mp.store.seen(home)?
     let fresh: Vec<Unread> = []
     for content in contents {
-        if mp.message.unwrap(me, content) is .Some(m) && m.kind == mp.message.Kind.Text {
+        if mp.message.unwrap(me, content) is .Some(m) && (m.kind == mp.message.Kind.Text || m.kind == mp.message.Kind.Who) {
             // Strangers stay unseen, so their messages appear if you trust them later.
             let .Some(at) = contacts.find_index { c => std.bytes.eq(c.key, m.sender) } else { continue }
-            if seen.insert(m.id.clone()) { fresh.push(Unread { name: contacts[at].name.clone(), message: m.clone() }) }
+            if seen.insert(m.id.clone()) { 
+                let shown = m.clone()
+                if m.kind == mp.message.Kind.Who { shown.text = who_text(contacts[at].name) }
+                fresh.push(Unread { name: contacts[at].name.clone(), message: shown })
+            }
         }
     }
     fresh.sort_by { a, b => a.message.sent_at.cmp(b.message.sent_at) }
@@ -394,6 +448,7 @@ pub fn main() -> u8 {
                 "" => true
                 "trust" => args.len() == 3
                 "send" => args.len() == 2
+                "name" => args.len() == 2
                 "update" => args.len() == 1
                 "inbox" => args.len() == 1 || (args.len() == 2 && args[1] == "--wait")
                 _ => false
@@ -411,6 +466,10 @@ pub fn main() -> u8 {
             match command {
                 "trust" => trust(home, me, args[1], args[2])?
                 "send" => send(home, me, args[1])?
+                "name" => {
+                    mp.store.set_own_name(home, args[1])?
+                    print("${mp.message.ICON} new contacts will see you as ${args[1]}\n")?
+                }
                 "inbox" => inbox(home, me, args.len() == 2)?
                 _ => status(home, me)?
             }

@@ -1,7 +1,7 @@
 /// The native alert that lets the person at the screen approve a change to their contacts.
 ///
-/// Every string here is a constant or a checked contact name, so nothing in it needs
-/// escaping for the tools below.
+/// Every string here is a constant, a checked contact name or a `mp.message.excerpt`, so nothing
+/// in it needs escaping for the tools below.
 namespace mp.approve
 
 const SECONDS: u64 = 60
@@ -14,7 +14,11 @@ pub struct Ask {
     pub action: str
     /// Something the person already set up will change, so the alert should stand out.
     pub alarming: bool = false
+    /// A third button that puts the decision off, or empty for none.
+    pub later: str = ""
 }
+
+const ASK_WHO: str = "Ask Who"
 
 /// What to ask before trusting someone as `name`. `replaces` says `name` is someone else today;
 /// `old_name` is what you already call this same person.
@@ -35,8 +39,10 @@ pub fn Ask.trust(name: str, replaces: bool, old_name: Option<str>) -> Ask {
 }
 
 /// What to ask when someone who ran your line wants to connect. They chose the name themselves.
-pub fn Ask.request(name: str) -> Ask {
-    Ask { title: "$name wants to connect", detail: "Only if you sent them your line.", action: "Trust" }
+/// `says` is what they wrote about themselves, or empty. You can ask them who they are once.
+pub fn Ask.request(name: str, says: str, can_ask: bool) -> Ask {
+    let detail = if says.is_empty() { "Did you send them your line?" } else { "They say: $says" }
+    Ask { title: "$name wants to connect", detail, action: "Trust", later: if can_ask { ASK_WHO } else { "" } }
 }
 
 priv fn command(program: str, args: [str]) -> std.sys.Command {
@@ -66,20 +72,25 @@ function run(argv) {
   alert.icon = icon
   if (argv[3] === 'alarming') alert.alertStyle = $.NSAlertStyleCritical
   alert.addButtonWithTitle(argv[2]).keyEquivalent = ''
+  if (argv[5]) alert.addButtonWithTitle(argv[5]).keyEquivalent = ''
   alert.addButtonWithTitle('Cancel').keyEquivalent = '\u001b'
   app.activateIgnoringOtherApps(true)
-  return alert.runModal == $.NSAlertFirstButtonReturn ? 'approved' : 'cancelled'
+  const clicked = alert.runModal
+  if (clicked == $.NSAlertFirstButtonReturn) return 'approved'
+  return argv[5] && clicked == $.NSAlertSecondButtonReturn ? 'later' : 'cancelled'
 }
 "#
 
 priv fn mac(ask: Ask) -> std.sys.Command {
     let level = if ask.alarming { "alarming" } else { "normal" }
-    command("/usr/bin/osascript", ["-l", "JavaScript", "-e", MAC_ALERT, ask.title.clone(), ask.detail.clone(), ask.action.clone(), level, mp.message.ICON])
+    command("/usr/bin/osascript", ["-l", "JavaScript", "-e", MAC_ALERT, ask.title.clone(), ask.detail.clone(), ask.action.clone(), level, mp.message.ICON, ask.later.clone()])
 }
 
 /// GNOME and other GTK desktops.
 priv fn zenity(ask: Ask) -> std.sys.Command {
-    command("/usr/bin/zenity", ["--question", "--no-markup", "--default-cancel", "--title=${mp.message.ICON} ${ask.title}", "--text=${ask.detail}", "--ok-label=${ask.action}", "--cancel-label=Cancel", "--timeout=$SECONDS"])
+    let args: Vec<str> = ["--question", "--no-markup", "--default-cancel", "--title=${mp.message.ICON} ${ask.title}", "--text=${ask.detail}", "--ok-label=${ask.action}", "--cancel-label=Cancel", "--timeout=$SECONDS"]
+    if !ask.later.is_empty() { args.push("--extra-button=${ask.later}") }
+    command("/usr/bin/zenity", args)
 }
 
 /// kdialog always makes the action its default button, so Return approves. An approval this soon
@@ -88,6 +99,9 @@ const KDE_TOO_SOON_MS: u64 = 1_500
 
 /// KDE Plasma.
 priv fn kdialog(ask: Ask) -> std.sys.Command {
+    if !ask.later.is_empty() {
+        return command("/usr/bin/kdialog", ["--title", mp.message.ICON, "--warningyesnocancel", "${ask.title}\n\n${ask.detail}", "--yes-label", ask.action.clone(), "--no-label", ask.later.clone(), "--cancel-label", "Cancel"])
+    }
     command("/usr/bin/kdialog", ["--title", mp.message.ICON, "--warningcontinuecancel", "${ask.title}\n\n${ask.detail}", "--continue-label", ask.action.clone(), "--cancel-label", "Cancel"])
 }
 
@@ -103,6 +117,8 @@ priv fn windows(ask: Ask) -> std.sys.Command {
 pub enum Answer {
     Yes
     No
+    /// The third button.
+    Later
     /// Nobody answered in time, or the alert went away by itself.
     Unanswered
     /// This system could not show an alert.
@@ -114,7 +130,10 @@ const CANCEL_TOO_SOON_MS: u64 = 400
 /// How zenity says that its own timeout ran out.
 const ZENITY_TIMEOUT: u8 = 5
 
-priv fn run(cmd: std.sys.Command, yes_code: u8, yes_text: str, min_ms: u64) -> Answer needs { std.sys.Process } {
+/// How a tool reports the third button: by exit code, and by what it prints unless that is empty.
+priv struct LaterSign { code: u8, text: str }
+
+priv fn run(cmd: std.sys.Command, yes_code: u8, yes_text: str, min_ms: u64, later: Option<LaterSign>) -> Answer needs { std.sys.Process } {
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind, .. } => return if kind is .TimedOut { Answer.Unanswered } else { Answer.Missing }
     }
@@ -123,6 +142,9 @@ priv fn run(cmd: std.sys.Command, yes_code: u8, yes_text: str, min_ms: u64) -> A
     let said = out.stdout.trim()
     if out.status == std.sys.Exit.Code(yes_code) && (yes_text.is_empty() || said == yes_text) {
         return if out.elapsed_ms >= min_ms { .Yes } else { .Unanswered }
+    }
+    if later is .Some(sign) && out.status == std.sys.Exit.Code(sign.code) && (sign.text.is_empty() || said == sign.text) {
+        return if out.elapsed_ms >= CANCEL_TOO_SOON_MS { .Later } else { .Unanswered }
     }
     let refused = if yes_text.is_empty() { out.status is .Code(_) && out.status != std.sys.Exit.Code(ZENITY_TIMEOUT) } else { said == "cancelled" }
     if refused && out.elapsed_ms >= CANCEL_TOO_SOON_MS { .No } else { .Unanswered }
@@ -140,15 +162,19 @@ priv fn linux(ask: Ask) -> Answer needs { std.sys.Process, std.sys.Env } {
     if kde { run_zenity(ask) } else { run_kdialog(ask) }
 }
 
-priv fn run_zenity(ask: Ask) -> Answer needs { std.sys.Process } { run(zenity(ask), 0, "", 0) }
+priv fn run_zenity(ask: Ask) -> Answer needs { std.sys.Process } {
+    run(zenity(ask), 0, "", 0, if ask.later.is_empty() { .None } else { .Some(LaterSign { code: 1, text: ask.later.clone() }) })
+}
 
-priv fn run_kdialog(ask: Ask) -> Answer needs { std.sys.Process } { run(kdialog(ask), 0, "", KDE_TOO_SOON_MS) }
+priv fn run_kdialog(ask: Ask) -> Answer needs { std.sys.Process } {
+    run(kdialog(ask), 0, "", KDE_TOO_SOON_MS, if ask.later.is_empty() { .None } else { .Some(LaterSign { code: 1, text: "" }) })
+}
 
 /// Shows the alert and returns what the person did.
 pub fn answer(ask: Ask) -> Answer needs { std.sys.Process, std.sys.Env } {
     match std.os.target() {
-        .MacOs => run(mac(ask), 0, "approved", 0)
-        .Windows => run(windows(ask), 6, "", 0)
+        .MacOs => run(mac(ask), 0, "approved", 0, .Some(LaterSign { code: 0, text: "later" }))
+        .Windows => run(windows(ask), 6, "", 0, .None)
         .Linux => linux(ask)
         _ => Answer.Missing
     }
@@ -159,6 +185,7 @@ pub fn approve(ask: Ask) -> bool needs { std.sys.Process, std.sys.Env } fails { 
     match answer(ask) {
         .Yes => true
         .No => false
+        .Later => false
         .Unanswered => false
         .Missing => fail mp.store.Stop { why: "could not show the approval alert; run this in a desktop session (Linux needs zenity or kdialog)" }
     }

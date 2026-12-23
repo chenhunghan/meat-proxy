@@ -17,6 +17,8 @@ pub enum Kind {
     Welcome
     /// Asks to connect: the text is the name the sender suggests for themselves.
     Request
+    /// Asks someone who wants to connect who they are. The text is empty.
+    Who
 }
 
 pub struct Message {
@@ -39,7 +41,7 @@ pub fn mailbox(recipient: [u8; 32]) -> str {
 /// Seals `text` with its kind and send time inside, so relays can neither read nor change them.
 pub fn wrap(sender: [u8; 32], recipient: [u8; 32], ephemeral: [u8; 32], sent_at: i64, kind: Kind, text: str) -> str fails { mp.sealed.Unreadable } {
     let plain = std.bytes.Bytes.new()
-    plain.push_byte(match kind { .Text => 0, .Welcome => 2, .Request => 3 })
+    plain.push_byte(match kind { .Text => 0, .Welcome => 2, .Request => 3, .Who => 4 })
     plain.push_u64_be(sent_at.to_u64())
     plain.push_str(text)
     std.enc.base64_str(mp.sealed.seal(sender, recipient, ephemeral, PROLOGUE, plain)?, .Standard)
@@ -52,7 +54,7 @@ pub fn unwrap(secret: [u8; 32], content: str) -> Option<Message> {
         let opened = mp.sealed.open(secret, PROLOGUE, sealed)?
         let bytes = opened.text.view_of()
         if bytes.len() < 9 { return .None }
-        let kind = match bytes[0] { 0 => Kind.Text, 2 => Kind.Welcome, 3 => Kind.Request, _ => return .None }
+        let kind = match bytes[0] { 0 => Kind.Text, 2 => Kind.Welcome, 3 => Kind.Request, 4 => Kind.Who, _ => return .None }
         let sent_at: u64 = 0
         for i in 1..9 { sent_at = (sent_at << 8) | bytes[i].to_u64() }
         let text = std.text.from_utf8_slice(bytes[9..])?
@@ -67,6 +69,26 @@ pub fn printable(text: str) -> str {
     let out: str = ""
     for c in text.chars() {
         if c == '\n' || c == '\t' || (c >= 32 && c != 127 && !(c >= 128 && c < 160)) { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// A stranger's text cut down for a pop-up: one short line, without anything the tools that draw
+/// pop-ups treat as markup or code. Only the person at the screen sees it.
+pub fn excerpt(text: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    let space = false
+    for c in text.chars() {
+        let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == ',' || c == '?' || c == '!' || c == '\'' || c == '-' || c == '@' || c == ':'
+        // Above ASCII, leave out spaces, quotes and marks that hide or reorder text.
+        let letter = c > 0xa0 && !(c >= 0x2000 && c <= 0x206f) && c != 0xfeff && c < 0xe0000
+        if !word && !letter { space = true; continue }
+        if count >= 140 { return "$out…" }
+        if space && !out.is_empty() { out.push(" ") }
+        space = false
+        std.text.push_char(mut out, c)
+        count += 1
     }
     out
 }

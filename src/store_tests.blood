@@ -29,15 +29,19 @@ test "a request never takes the name of a contact" {
     check_name(free_name(one, long))?
 }
 
-test "your own name comes from your login" {
-    provide { std.sys.Env.Test } {
+test "your own name comes from your login until you set it" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
         std.sys.Env.TestControl.set("USER", "A. Lice-99")
-        assert own_name() == "a-lice-99"
+        assert own_name("/h")? == "a-lice-99"
         std.sys.Env.TestControl.set("USER", "ibm-bob.")
-        assert own_name() == "ibm-bob"
-        check_name(own_name())?
+        assert own_name("/h")? == "ibm-bob"
+        check_name(own_name("/h")?)?
         std.sys.Env.TestControl.set("USER", "---")
-        assert own_name() == "friend"
+        assert own_name("/h")? == "friend"
+        assert (try set_own_name("/h", "IBM Bob")).is_err()
+        set_own_name("/h", "ibm-bob")?
+        assert own_name("/h")? == "ibm-bob"
     }
 }
 
