@@ -1,46 +1,41 @@
 namespace mp.store
 
-test "invite codes round trip and catch typos" {
+test "codes round trip and catch typos" {
     let key: [u8; 32] = [9u8; 32]
-    let code: [u8; 16] = [7u8; 16]
-    let text = invite_word(key, code, 1700000000)
-    let back = parse_invite_word(text)?
-    assert std.bytes.eq(back.key, key) && std.bytes.eq(back.code, code) && back.made_at == 1700000000
+    let text = word(key)
+    assert std.bytes.eq(parse_key(text)?, key)
     for i in 0..text.len() {
         let bytes = std.bytes.of_str(text)
         bytes[i] = if bytes[i] == 'a' { 'b' } else { 'a' }
-        assert (try parse_invite_word(std.text.from_utf8(bytes)?)).is_err()
+        assert (try parse_key(std.text.from_utf8(bytes)?)).is_err()
     }
-    assert (try parse_invite_word(text[0..60])).is_err()
-    for bad in ["", "mp1", "bob", word(key), "mp1aaaa"] { assert (try parse_invite_word(bad)).is_err() }
+    assert (try parse_key(text[0..40])).is_err()
+    for bad in ["", "mp1", "bob", "mp1aaaa"] { assert (try parse_key(bad)).is_err() }
 }
 
-test "an invitation is answered once, by its code, before it expires" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/h")?
-        let old: [u8; 16] = [1u8; 16]
-        let code: [u8; 16] = [2u8; 16]
-        let wrong: [u8; 16] = [3u8; 16]
-        let bob: [u8; 32] = [4u8; 32]
-        let eve: [u8; 32] = [5u8; 32]
-        save_invite("/h", "bob", old, 100)?
-        save_invite("/h", "bob", code, 100)?
-        assert invites("/h", 100)?.len() == 1
-        assert accept("/h", eve, wrong, 101)?.is_none()
-        assert accept("/h", eve, old, 101)?.is_none()
-        assert accept("/h", eve, code, 100 + INVITE_SECONDS)?.is_none()
-        assert contacts("/h")?.is_empty()
-        assert accept("/h", bob, code, 101)? == Option<str>.Some("bob")
-        assert accept("/h", eve, code, 102)?.is_none()
-        let all = contacts("/h")?
-        assert all.len() == 1 && std.bytes.eq(all[0].key, bob)
-    }
+test "a line from another version says to update" {
+    let longer: [u8; 48] = [9u8; 48]
+    let why = try { let _ = parse_key(word(longer))?; "" } catch { Stop { why } => why.clone() }
+    assert why.contains("another version")
+}
+
+test "a request never takes the name of a contact" {
+    let key: [u8; 32] = [1u8; 32]
+    let all: Vec<Contact> = [Contact { name: "bob", key, confirmed: true }, Contact { name: "bob-2", key, confirmed: true }]
+    assert free_name(all, "eve") == "eve"
+    assert free_name(all, "bob") == "bob-3"
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let one: Vec<Contact> = [Contact { name: long.clone(), key, confirmed: true }]
+    check_name(free_name(one, long))?
 }
 
 test "your own name comes from your login" {
     provide { std.sys.Env.Test } {
         std.sys.Env.TestControl.set("USER", "A. Lice-99")
-        assert own_name() == "alice99"
+        assert own_name() == "a-lice-99"
+        std.sys.Env.TestControl.set("USER", "ibm-bob.")
+        assert own_name() == "ibm-bob"
+        check_name(own_name())?
         std.sys.Env.TestControl.set("USER", "---")
         assert own_name() == "friend"
     }

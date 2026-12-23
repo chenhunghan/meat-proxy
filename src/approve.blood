@@ -34,6 +34,11 @@ pub fn Ask.trust(name: str, replaces: bool, old_name: Option<str>) -> Ask {
     Ask { title: "Trust $name?", detail: "This lets $name message your agents.", action: "Trust" }
 }
 
+/// What to ask when someone who ran your line wants to connect. They chose the name themselves.
+pub fn Ask.request(name: str) -> Ask {
+    Ask { title: "$name wants to connect", detail: "Only if you sent them your line.", action: "Trust" }
+}
+
 priv fn command(program: str, args: [str]) -> std.sys.Command {
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
@@ -95,15 +100,32 @@ priv fn windows(ask: Ask) -> std.sys.Command {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Answer { Yes, No, Missing }
+pub enum Answer {
+    Yes
+    No
+    /// Nobody answered in time, or the alert went away by itself.
+    Unanswered
+    /// This system could not show an alert.
+    Missing
+}
+
+/// No person reads an alert and cancels it this fast; a tool that could not open its window does.
+const CANCEL_TOO_SOON_MS: u64 = 400
+/// How zenity says that its own timeout ran out.
+const ZENITY_TIMEOUT: u8 = 5
 
 priv fn run(cmd: std.sys.Command, yes_code: u8, yes_text: str, min_ms: u64) -> Answer needs { std.sys.Process } {
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { kind, .. } => return if kind is .TimedOut { Answer.No } else { Answer.Missing }
+        std.sys.IoError { kind, .. } => return if kind is .TimedOut { Answer.Unanswered } else { Answer.Missing }
     }
     if out.status is .Code(127) { return .Missing }
-    let yes = !out.timed_out && out.elapsed_ms >= min_ms && out.status == std.sys.Exit.Code(yes_code) && (yes_text.is_empty() || out.stdout.trim() == yes_text)
-    if yes { .Yes } else { .No }
+    if out.timed_out { return .Unanswered }
+    let said = out.stdout.trim()
+    if out.status == std.sys.Exit.Code(yes_code) && (yes_text.is_empty() || said == yes_text) {
+        return if out.elapsed_ms >= min_ms { .Yes } else { .Unanswered }
+    }
+    let refused = if yes_text.is_empty() { out.status is .Code(_) && out.status != std.sys.Exit.Code(ZENITY_TIMEOUT) } else { said == "cancelled" }
+    if refused && out.elapsed_ms >= CANCEL_TOO_SOON_MS { .No } else { .Unanswered }
 }
 
 priv fn env(name: str) -> str needs { std.sys.Env } {
@@ -122,17 +144,22 @@ priv fn run_zenity(ask: Ask) -> Answer needs { std.sys.Process } { run(zenity(as
 
 priv fn run_kdialog(ask: Ask) -> Answer needs { std.sys.Process } { run(kdialog(ask), 0, "", KDE_TOO_SOON_MS) }
 
-/// Shows the alert. Anything but a click on the action button is a no.
-pub fn approve(ask: Ask) -> bool needs { std.sys.Process, std.sys.Env } fails { mp.store.Stop } {
-    let answer = match std.os.target() {
+/// Shows the alert and returns what the person did.
+pub fn answer(ask: Ask) -> Answer needs { std.sys.Process, std.sys.Env } {
+    match std.os.target() {
         .MacOs => run(mac(ask), 0, "approved", 0)
         .Windows => run(windows(ask), 6, "", 0)
         .Linux => linux(ask)
         _ => Answer.Missing
     }
-    match answer {
+}
+
+/// Whether the person clicked the action button.
+pub fn approve(ask: Ask) -> bool needs { std.sys.Process, std.sys.Env } fails { mp.store.Stop } {
+    match answer(ask) {
         .Yes => true
         .No => false
+        .Unanswered => false
         .Missing => fail mp.store.Stop { why: "could not show the approval alert; run this in a desktop session (Linux needs zenity or kdialog)" }
     }
 }

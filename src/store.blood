@@ -1,23 +1,17 @@
 /// What `mp` keeps on disk: your secret key, your contacts, and which messages you have seen.
 namespace mp.store
 
-/// How long the line you send someone stays usable.
-pub const INVITE_SECONDS: i64 = 7 * 86_400
-
 /// Something went wrong that the person running `mp` should read.
 pub struct Stop { pub why: str }
 
-/// `confirmed` is false after you run someone's line, until something they sent shows that their
-/// side accepted you. Their line may have been used before, and only they can tell.
+/// `confirmed` is false after you run someone's line, until something they sent shows that they
+/// accepted you.
 pub struct Contact { pub name: str, pub key: [u8; 32], pub confirmed: bool }
-
-/// Someone you approved who has not answered yet. Whoever answers with `code` becomes `name`.
-pub struct Invite { pub name: str, pub code: [u8; 16], pub made_at: i64 }
 
 pub fn io_stop(e: std.sys.IoError) -> Stop { Stop { why: "cannot use ${e.path}: ${std.text.show(e.kind)}" } }
 
 /// Bytes as one copyable word: `mp1`, then the bytes and a 4-byte checksum in base32.
-priv fn word(data: [u8]) -> str {
+pub fn word(data: [u8]) -> str {
     let sum_input = std.bytes.Bytes.new()
     sum_input.push_str("mp/0 word")
     sum_input.push_bytes(data)
@@ -34,35 +28,15 @@ priv fn unword(text: str, len: u64) -> Vec<u8> fails { Stop } {
     let upper = std.bytes.Bytes.new()
     for i in 3..text.len() { upper.push_byte(std.text.ascii_upper(text.byte(i))) }
     let raw = std.enc.base32_decode_vec(upper, .StandardNoPad) catch { std.Malformed { .. } => fail bad }
-    if raw.len() != len + 4 { fail bad }
-    raw.truncate(len)
+    if raw.len() <= 4 { fail bad }
+    raw.truncate(raw.len() - 4)
     if word(raw) != text { fail bad }
+    if raw.len() != len { fail Stop { why: "that line is from another version of mp; both of you should update, then use a new line" } }
     raw
 }
 
-/// The code in the line you send: your public key, the one-time code and when it was made.
-pub fn invite_word(key: [u8; 32], code: [u8; 16], made_at: i64) -> str {
-    let buf = std.bytes.Bytes.new()
-    buf.push_bytes(key)
-    buf.push_bytes(code)
-    buf.push_u64_be(made_at.to_u64())
-    word(buf)
-}
-
-@derive(Copy)
-pub struct Invitation { pub key: [u8; 32], pub code: [u8; 16], pub made_at: i64 }
-
-pub fn parse_invite_word(text: str) -> Invitation fails { Stop } {
-    let raw = unword(text, 56)?
-    let made_at: u64 = 0
-    for i in 48..56 { made_at = (made_at << 8) | raw[i].to_u64() }
-    let out = Invitation { key: [0u8; 32], code: [0u8; 16], made_at: made_at.to_i64() }
-    for i in 0..32 { out.key[i] = raw[i] }
-    for i in 0..16 { out.code[i] = raw[i + 32] }
-    out
-}
-
-priv fn parse_key(text: str) -> [u8; 32] fails { Stop } {
+/// The key in a line or a contact.
+pub fn parse_key(text: str) -> [u8; 32] fails { Stop } {
     let raw = unword(text, 32)?
     let key: [u8; 32] = [0u8; 32]
     for i in 0..32 { key[i] = raw[i] }
@@ -76,9 +50,14 @@ pub fn own_name() -> str needs { std.sys.Env } {
         .None => match std.sys.Env.var("USERNAME") { .Some(v) => v.clone(), .None => "" }
     }
     let name = std.bytes.Bytes.new()
+    let gap = false
     for i in 0..login.len() {
         let c = std.text.ascii_lower(login.byte(i))
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) && name.len() < 32 { name.push_byte(c) }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if gap && name.len() > 0 && name.len() < 31 { name.push_byte('-') }
+            gap = false
+            if name.len() < 32 { name.push_byte(c) }
+        } else { gap = true }
     }
     if name.is_empty() { "friend" } else { name.to_str() ?? "friend" }
 }
@@ -177,64 +156,38 @@ pub fn save_contact(home: str, name: str, key: [u8; 32], confirmed: bool) needs 
     std.sys.Fs.write_atomic(std.path.join(home, "contacts"), text) catch { e => fail io_stop(e) }
 }
 
-/// Invitations that can still be answered at `now`.
-pub fn invites(home: str, now: i64) -> Vec<Invite> needs { std.sys.Fs } fails { Stop } {
-    let out: Vec<Invite> = []
-    let bad = Stop { why: "the invites file is damaged; delete it and run mp trust again" }
-    for line in read_or_empty(std.path.join(home, "invites"))?.lines() {
-        let parts = line.split(" ")
-        if parts.len() != 3 { fail bad }
-        let code: [u8; 16] = [0u8; 16]
-        let made_at: i64 = 0
-        let len: u64 = 0
-        try {
-            len = std.enc.hex_decode(parts[1], mut code)?
-            made_at = std.num.parse_i64(parts[2])?
-        } catch { std.Malformed { .. } | std.Overflow { .. } => { len = 0 } }
-        if len != 16 { fail bad }
-        if now - made_at < INVITE_SECONDS { out.push(Invite { name: parts[0].clone(), code, made_at }) }
+/// `wanted`, or `wanted-2` and so on when that is someone else: a request never replaces a contact.
+pub fn free_name(contacts: Vec<Contact>, wanted: str) -> str {
+    let name = wanted.clone()
+    // Names are at most 32 long, so leave room for the number.
+    let stem = if wanted.len() > 26 { wanted[0..26] } else { wanted }
+    let n: u64 = 2
+    loop {
+        if !contacts.any({ c => c.name == name }) { return name }
+        name = "$stem-$n"
+        n += 1
     }
-    out
 }
 
-priv fn write_invites(home: str, all: Vec<Invite>) needs { std.sys.Fs } fails { Stop } {
-    let text: str = ""
-    for i in all { text.push("${i.name} ${std.enc.hex_str(i.code)} ${i.made_at}\n") }
-    std.sys.Fs.write_atomic(std.path.join(home, "invites"), text) catch { e => fail io_stop(e) }
-}
+/// The people whose request you declined, by key.
+pub fn declined(home: str) -> Set<str> needs { std.sys.Fs } fails { Stop } { lines(home, "declined")? }
 
-/// Remembers an approved invitation, replacing an older one for `name`. Call it holding the lock.
-pub fn save_invite(home: str, name: str, code: [u8; 16], now: i64) needs { std.sys.Fs } fails { Stop } {
-    let all: Vec<Invite> = []
-    for i in invites(home, now)? { if i.name != name { all.push(i.clone()) } }
-    all.push(Invite { name: name.clone(), code, made_at: now })
-    write_invites(home, all)?
-}
+pub fn decline(home: str, key: [u8; 32]) needs { std.sys.Fs } fails { Stop } { append(home, "declined", "${word(key)}\n")? }
 
-/// Turns the invitation that `code` answers into a contact, once. Call it holding the lock.
-pub fn accept(home: str, key: [u8; 32], code: [u8], now: i64) -> Option<str> needs { std.sys.Fs } fails { Stop } {
-    let left: Vec<Invite> = []
-    let name: Option<str> = .None
-    for i in invites(home, now)? {
-        if name.is_none() && std.crypto.ct_eq(i.code, code) { name = .Some(i.name.clone()) } else { left.push(i.clone()) }
-    }
-    if name is .Some(n) {
-        save_contact(home, n, key, true)?
-        write_invites(home, left)?
-    }
-    name
-}
-
-pub fn seen(home: str) -> Set<str> needs { std.sys.Fs } fails { Stop } {
+priv fn lines(home: str, file: str) -> Set<str> needs { std.sys.Fs } fails { Stop } {
     let out: Set<str> = Set.new()
-    for line in read_or_empty(std.path.join(home, "seen"))?.lines() { let _ = out.insert(line.clone()) }
+    for line in read_or_empty(std.path.join(home, file))?.lines() { let _ = out.insert(line.clone()) }
     out
 }
 
-pub fn mark_seen(home: str, ids: str) needs { std.sys.Fs } fails { Stop } {
+priv fn append(home: str, file: str, text: str) needs { std.sys.Fs } fails { Stop } {
     try {
-        let fd = std.sys.Fs.open(std.path.join(home, "seen"), .Append)?
+        let fd = std.sys.Fs.open(std.path.join(home, file), .Append)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, ids)?
+        std.sys.Fs.write_all(fd, text)?
     } catch { e => fail io_stop(e) }
 }
+
+pub fn seen(home: str) -> Set<str> needs { std.sys.Fs } fails { Stop } { lines(home, "seen")? }
+
+pub fn mark_seen(home: str, ids: str) needs { std.sys.Fs } fails { Stop } { append(home, "seen", ids)? }

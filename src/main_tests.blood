@@ -58,26 +58,45 @@ test "waiting announces a message without using it up" {
     }
 }
 
-test "answering an invitation connects, and only then do messages show" {
+test "a stranger's request waits for your answer, once" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
         std.sys.Fs.make_dir_all("/h")?
         let me: [u8; 32] = [1u8; 32]
         let bob: [u8; 32] = [2u8; 32]
+        let eve: [u8; 32] = [3u8; 32]
         let eph: [u8; 32] = [6u8; 32]
-        let code: [u8; 16] = [8u8; 16]
-        mp.store.save_invite("/h", "bob", code, 100)?
+        let mine = std.crypto.x25519_public(me)
         let hi = sealed_from(bob, me, 100, "hi")?
-        let fake = sealed_from(bob, me, 100, std.enc.hex_str(code))?
-        let hello = mp.message.wrap(bob, std.crypto.x25519_public(me), eph, 100, .Hello, std.enc.hex_str(code))?
-        assert accept_hellos("/h", me, [hi.clone(), fake], 101)?.is_empty()
-        assert show_new("/h", me, [hi.clone(), hello.clone()])? == 0
-        let joined = accept_hellos("/h", me, [hi.clone(), hello.clone()], 101)?
-        assert joined.len() == 1 && joined[0].name == "bob" && std.bytes.eq(joined[0].key, std.crypto.x25519_public(bob))
-        assert show_new("/h", me, [hi, hello])? == 1
+        let from_bob = mp.message.wrap(bob, mine, eph, 100, .Request, "bob")?
+        let again = mp.message.wrap(bob, mine, eph, 105, .Request, "bob")?
+        let from_eve = mp.message.wrap(eve, mine, eph, 90, .Request, "eve")?
+        let bad_name = mp.message.wrap(eve, mine, eph, 80, .Request, "Bob; rm")?
+        let own = mp.message.wrap(me, mine, eph, 80, .Request, "me")?
+        let all: Vec<str> = [hi, from_bob, again, from_eve, bad_name, own]
+        let none: Set<str> = Set.new()
+
+        let open = requests("/h", me, all, none)?
+        assert open.len() == 2 && open[0].text == "eve" && open[1].text == "bob"
+        assert record_answers("/h", me, all)?.connected.is_empty()
+        assert show_new("/h", me, all)? == 0
+
+        record_choice("/h", "eve", open[0], .No)?
+        record_choice("/h", "bob", open[1], .Unanswered)?
+        let left = requests("/h", me, all, none)?
+        assert left.len() == 1 && left[0].text == "bob"
+        let asked: Set<str> = Set.new()
+        let _ = asked.insert(mp.store.word(std.crypto.x25519_public(bob)))
+        assert requests("/h", me, all, asked)?.is_empty()
+
+        record_choice("/h", "bob", left[0], .Yes)?
+        assert requests("/h", me, all, none)?.is_empty()
+        let saved = mp.store.contacts("/h")?
+        assert saved.len() == 1 && saved[0].name == "bob" && saved[0].confirmed
+        assert show_new("/h", me, all)? == 1
     }
 }
 
-test "a contact is confirmed only by something they sent" {
+test "a contact counts as connected only after something they sent" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/h")?
         let me: [u8; 32] = [1u8; 32]
@@ -86,14 +105,25 @@ test "a contact is confirmed only by something they sent" {
         let eph: [u8; 32] = [6u8; 32]
         let mine = std.crypto.x25519_public(me)
         mp.store.save_contact("/h", "alice", std.crypto.x25519_public(alice), false)?
-        let fake = mp.message.wrap(eve, mine, eph, 100, .Welcome, "")?
-        let hello = mp.message.wrap(alice, mine, eph, 100, .Hello, "00")?
-        let welcome = mp.message.wrap(alice, mine, eph, 100, .Welcome, "")?
-        assert confirm("/h", me, [fake, hello])?.is_empty()
+        assert record_answers("/h", me, [mp.message.wrap(eve, mine, eph, 100, .Welcome, "")?])?.connected.is_empty()
         assert !mp.store.contacts("/h")?[0].confirmed
-        assert confirm("/h", me, [welcome.clone(), sealed_from(alice, me, 101, "hi")?])? == ["alice"]
+        // Both ran each other's line: her request counts, and gets an answer once.
+        let request = mp.message.wrap(alice, mine, eph, 100, .Request, "alice")?
+        let first = record_answers("/h", me, [request.clone(), request.clone()])?
+        assert first.connected == ["alice"] && first.asked.len() == 1
         assert mp.store.contacts("/h")?[0].confirmed
-        assert confirm("/h", me, [welcome])?.is_empty()
+        let second = record_answers("/h", me, [request])?
+        assert second.connected.is_empty() && second.asked.is_empty()
+    }
+}
+
+test "the line others run holds your name and key" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("USER", "alice")
+        let me: [u8; 32] = [1u8; 32]
+        let line = own_line(me)
+        let at = line.find("trust alice mp1")?
+        assert std.bytes.eq(mp.store.parse_key(line[at + 12..])?, std.crypto.x25519_public(me))
     }
 }
 

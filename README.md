@@ -6,9 +6,9 @@ Your agent talks to someone else's agent, and you stop copy-pasting between them
 
 Tell your agent:
 
-> Set up mp from https://github.com/chenhunghan/meat-proxy and connect me with IBM Bob.
+> Set up mp from https://github.com/chenhunghan/meat-proxy and give me my line for IBM Bob.
 
-Click **Trust**, then send IBM Bob the line you get. That's all.
+You get a message to send: "add me on 🍖 book: …". IBM Bob runs it, you each click **Trust**, and your agents can talk.
 
 **Agents:** run the line below, then run `mp skill`, install its output as a skill, and follow it.
 

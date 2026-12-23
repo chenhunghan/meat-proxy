@@ -11,7 +11,8 @@ const FETCH_LIMIT: u64 = 500
 
 const USAGE: str = """
     usage:
-      mp trust NAME [CODE]     connect with someone, after you approve a pop-up
+      mp                       show your contacts, and the line that lets others add you
+      mp trust NAME CODE       add the person whose line this is
       mp send NAME < FILE      send a markdown message
       mp inbox [--wait]        print new messages; --wait only blocks until there are some
       mp skill                 print the skill that teaches agents to use mp
@@ -21,7 +22,6 @@ const USAGE: str = """
     """
 /// Installs `mp` when needed, then runs it with the arguments that follow.
 const INSTALL: str = "curl -fsSL https://github.com/chenhunghan/meat-proxy/releases/latest/download/install.sh | sh -s --"
-const SKILL_HINT: str = "Agents: run `mp skill` to learn mp, and install it as a skill if you have not.\n"
 
 priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { mp.store.Stop } {
     let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail mp.store.Stop { why: "the system gave no randomness" } }
@@ -36,64 +36,46 @@ priv fn print(text: str) needs { std.sys.Stdio } fails { mp.store.Stop } {
 
 priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
 
-priv fn status(home: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { mp.store.Stop } {
+/// What you send people: the same line for everyone, for as long as you keep your key.
+priv fn own_line(me: [u8; 32]) -> str needs { std.sys.Env } {
+    "$INSTALL trust ${mp.store.own_name()} ${mp.store.word(std.crypto.x25519_public(me))}"
+}
+
+priv fn status(home: str, me: [u8; 32]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { mp.store.Stop } {
     let out = "contacts:\n"
     let contacts = mp.store.contacts(home)?
-    let invites = mp.store.invites(home, unix_now())?
-    if contacts.is_empty() && invites.is_empty() { out.push("  none yet\n") }
-    for c in contacts { out.push("  ${c.name}${if c.confirmed { "" } else { " (has not confirmed yet)" }}\n") }
-    for i in invites { out.push("  ${i.name} (has not run your line yet)\n") }
-    print("$out\n$USAGE\n")?
+    if contacts.is_empty() { out.push("  none yet\n") }
+    for c in contacts { out.push("  ${c.name}${if c.confirmed { "" } else { " (has not accepted yet)" }}\n") }
+    print("$out\nto connect with someone, send them this:\n\nadd me on ${mp.message.ICON} book:\n${own_line(me)}\n\n$USAGE\n")?
 }
 
-/// `mp trust NAME`: approve someone and get the line to send them.
-priv fn invite(home: str, me: [u8; 32], name: str)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { mp.store.Stop } {
-    mp.store.check_name(name)?
-    let contacts = mp.store.contacts(home)?
-    let replaces = contacts.find_index { c => c.name == name }.is_some()
-    approve_or_stop(mp.approve.Ask.trust(name, replaces, .None))?
-    let bytes = random32()?
-    let code: [u8; 16] = [0u8; 16]
-    for i in 0..16 { code[i] = bytes[i] }
-    let now = unix_now()
-    std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { mp.store.save_invite(home, name, code, now)? } catch {
-        std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
-        mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
-    }
-    let line = "$INSTALL trust ${mp.store.own_name()} ${mp.store.invite_word(std.crypto.x25519_public(me), code, now)}"
-    print("Send this line to $name privately. It works once, for 7 days:\n\n  $line\n\nYou are connected as soon as $name runs it.\n$SKILL_HINT")?
-}
-
-/// `mp trust NAME CODE`: approve the person whose line this is, and answer them.
-priv fn join(home: str, me: [u8; 32], name: str, code: str)
+/// `mp trust NAME CODE`: approve the person whose line this is, and ask them to connect.
+priv fn trust(home: str, me: [u8; 32], name: str, code: str)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
     fails { mp.store.Stop } {
     mp.store.check_name(name)?
-    let from = mp.store.parse_invite_word(code)?
+    let key = mp.store.parse_key(code)?
+    if std.bytes.eq(key, std.crypto.x25519_public(me)) { fail mp.store.Stop { why: "that is your own line; send it to the person you want to connect with" } }
     let known = false
     let confirmed = false
     let replaces = false
     let old_name: Option<str> = .None
     for c in mp.store.contacts(home)? {
-        let same = std.bytes.eq(c.key, from.key)
+        let same = std.bytes.eq(c.key, key)
         if same { confirmed = c.confirmed }
         if c.name == name { if same { known = true } else { replaces = true } }
         if c.name != name && same { old_name = .Some(c.name.clone()) }
     }
-    if !confirmed && unix_now() - from.made_at >= mp.store.INVITE_SECONDS {
-        fail mp.store.Stop { why: "this line has expired; ask $name for a new one" }
-    }
     if !known {
         approve_or_stop(mp.approve.Ask.trust(name, replaces, old_name))?
-        std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { mp.store.save_contact(home, name, from.key, confirmed)? } catch {
+        std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { mp.store.save_contact(home, name, key, confirmed)? } catch {
             std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
             mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
         }
     }
-    let _ = post(me, name, from.key, .Hello, std.enc.hex_str(from.code))?
+    let _ = post(me, name, key, .Request, mp.store.own_name())?
     if confirmed { return print("${mp.message.ICON} connected to $name\n")? }
-    print("${mp.message.ICON} trusted $name; waiting for $name to confirm\n")?
+    print("${mp.message.ICON} asked $name to connect; waiting for $name to accept\n")?
 }
 
 priv fn approve_or_stop(ask: mp.approve.Ask) needs { std.sys.Process, std.sys.Env } fails { mp.store.Stop } {
@@ -146,80 +128,154 @@ priv fn post(me: [u8; 32], name: str, to: [u8; 32], kind: mp.message.Kind, text:
 priv fn send(home: str, me: [u8; 32], name: str)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
     fails { mp.store.Stop } {
-    let invites = mp.store.invites(home, unix_now())?
-    let waiting = invites.find_index { i => i.name == name }.is_some()
-    let unconfirmed = mp.store.contacts(home)?.find_index { c => c.name == name && !c.confirmed }.is_some()
-    if waiting || unconfirmed {
-        // They may have answered since; pick that up before sending.
-        let got = fetch_all(me, all_since())
-        let _ = connect(home, me, got.contents)?
+    if mp.store.contacts(home)?.any({ c => c.name == name && !c.confirmed }) {
+        // They may have accepted since.
+        for joined in settle(home, me, fetch_all(me, all_since()).contents)? { print("${mp.message.ICON} $joined is connected\n")? }
     }
     let contacts = mp.store.contacts(home)?
     let .Some(at) = contacts.find_index { c => c.name == name } else {
-        let why = if waiting { "$name has not run the line you sent them yet" } else { "$name is not a contact; your user can connect with: mp trust $name" }
-        fail mp.store.Stop { why }
+        fail mp.store.Stop { why: "$name is not a contact; run mp inbox to see if they asked to connect, or have your user send them the line that mp prints" }
     }
     let accepted = post(me, name, contacts[at].key, .Text, read_message()?)?
     print("sent to $name ($accepted of ${RELAYS.len()} relays)\n")?
     if !contacts[at].confirmed {
-        print("${mp.message.ICON} $name has not confirmed yet; if that lasts, ask for a new line\n")?
+        print("${mp.message.ICON} $name has not accepted yet, and sees this once they do\n")?
     }
 }
 
-/// Makes contacts of the people who answered your invitations, and returns them.
-priv fn accept_hellos(home: str, me: [u8; 32], contents: Vec<str>, now: i64) -> Vec<mp.store.Contact>
-    needs { std.sys.Fs } fails { mp.store.Stop } {
-    let joined: Vec<mp.store.Contact> = []
-    if mp.store.invites(home, now)?.is_empty() { return joined }
+/// Brings contacts up to date without asking you anything: whoever writes to you has accepted you,
+/// and a contact who asks to connect is accepted already. Returns the names newly connected.
+priv fn settle(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { mp.store.Stop } {
+    let changes = std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { record_answers(home, me, contents)? } catch {
+        std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
+        mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
+    }
+    for c in changes.asked { welcome(me, c) }
+    changes.connected
+}
+
+priv struct Changes {
+    /// Names whose side is now known to have accepted you.
+    connected: Vec<str>
+    /// Contacts who asked to connect, and wait to hear that you accepted.
+    asked: Vec<mp.store.Contact>
+}
+
+priv fn record_answers(home: str, me: [u8; 32], contents: Vec<str>) -> Changes needs { std.sys.Fs } fails { mp.store.Stop } {
+    let out = Changes { connected: [], asked: [] }
+    let contacts = mp.store.contacts(home)?
+    let seen = mp.store.seen(home)?
     for content in contents {
-        if mp.message.unwrap(me, content) is .Some(m) && m.kind == mp.message.Kind.Hello {
-            let code = std.enc.hex_decode_vec(m.text) catch { std.Malformed { .. } => [] }
-            if code.len() == 16 && mp.store.accept(home, m.sender, code, now)? is .Some(name) {
-                joined.push(mp.store.Contact { name: name.clone(), key: m.sender, confirmed: true })
+        let .Some(m) = mp.message.unwrap(me, content) else { continue }
+        let .Some(at) = contacts.find_index { c => std.bytes.eq(c.key, m.sender) } else { continue }
+        let name = contacts[at].name.clone()
+        if !contacts[at].confirmed && !out.connected.contains(name) {
+            mp.store.save_contact(home, name, m.sender, true)?
+            out.connected.push(name.clone())
+        }
+        if m.kind == mp.message.Kind.Request && seen.insert(m.id.clone()) {
+            mp.store.mark_seen(home, "${m.id}\n")?
+            if !out.asked.any({ c => c.name == name }) { out.asked.push(contacts[at].clone()) }
+        }
+    }
+    out
+}
+
+/// Tells `to` that you accepted them. If this is lost, the first message you send tells them too.
+priv fn welcome(me: [u8; 32], to: mp.store.Contact)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let _ = try { post(me, to.name, to.key, .Welcome, "")? } catch { mp.store.Stop { .. } => 0 }
+}
+
+/// Requests from strangers that you have neither answered nor been asked about by this process,
+/// oldest first and one per person.
+priv fn requests(home: str, me: [u8; 32], contents: Vec<str>, asked: Set<str>) -> Vec<mp.message.Message> needs { std.sys.Fs } fails { mp.store.Stop } {
+    let contacts = mp.store.contacts(home)?
+    let skip = mp.store.declined(home)?
+    let seen = mp.store.seen(home)?
+    let own = std.crypto.x25519_public(me)
+    let out: Vec<mp.message.Message> = []
+    for content in contents {
+        let .Some(m) = mp.message.unwrap(me, content) else { continue }
+        if m.kind != mp.message.Kind.Request || seen.contains(m.id) || std.bytes.eq(m.sender, own) { continue }
+        if contacts.any({ c => std.bytes.eq(c.key, m.sender) }) { continue }
+        if (try mp.store.check_name(m.text)).is_err() { continue }
+        let who = mp.store.word(m.sender)
+        if !asked.contains(who) && skip.insert(who) { out.push(m.clone()) }
+    }
+    out.sort_by { a, b => a.sent_at.cmp(b.sent_at) }
+    out
+}
+
+/// Asks you about each new request with a pop-up; returns the names you accepted.
+priv fn ask_requests(home: str, me: [u8; 32], contents: Vec<str>, mut asked: Set<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { mp.store.Stop } {
+    let names: Vec<str> = []
+    loop {
+        let waiting = requests(home, me, contents, asked)?
+        if waiting.is_empty() { return names }
+        let m = waiting[0].clone()
+        let name = mp.store.free_name(mp.store.contacts(home)?, m.text)
+        let _ = asked.insert(mp.store.word(m.sender))
+        let answer = mp.approve.answer(mp.approve.Ask.request(name))
+        std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { record_choice(home, name, m, answer)? } catch {
+            std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
+            mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
+        }
+        match answer {
+            .Yes => {
+                welcome(me, mp.store.Contact { name: name.clone(), key: m.sender, confirmed: true })
+                names.push(name)
+            }
+            .No => print("${mp.message.ICON} declined $name\n")?
+            .Unanswered => {
+                print("${mp.message.ICON} $name wants to connect, but nobody answered the pop-up; mp inbox asks again\n")?
+                return names
+            }
+            .Missing => {
+                print("${mp.message.ICON} $name wants to connect, but the pop-up needs a desktop session (on Linux with zenity or kdialog)\n")?
+                return names
             }
         }
     }
-    joined
 }
 
-/// Confirms the contacts who wrote to you: they can only do that after accepting you. Returns
-/// their names.
-priv fn confirm(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { mp.store.Stop } {
-    let names: Vec<str> = []
-    let open: Vec<mp.store.Contact> = []
-    for c in mp.store.contacts(home)? { if !c.confirmed { open.push(c.clone()) } }
-    if open.is_empty() { return names }
-    for content in contents {
-        if mp.message.unwrap(me, content) is .Some(m) && m.kind != mp.message.Kind.Hello {
-            let .Some(at) = open.find_index { c => std.bytes.eq(c.key, m.sender) } else { continue }
-            if names.contains(open[at].name) { continue }
-            mp.store.save_contact(home, open[at].name, m.sender, true)?
-            names.push(open[at].name.clone())
-        }
+/// Remembers a yes or a no, so nobody is asked about twice.
+priv fn record_choice(home: str, name: str, m: mp.message.Message, answer: mp.approve.Answer) needs { std.sys.Fs } fails { mp.store.Stop } {
+    match answer {
+        .Yes => mp.store.save_contact(home, name, m.sender, true)?
+        .No => mp.store.decline(home, m.sender)?
+        _ => return
     }
-    names
+    mp.store.mark_seen(home, "${m.id}\n")?
 }
 
-/// Completes connections from both sides; returns the names now connected.
-priv fn connect(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
-    fails { mp.store.Stop } {
-    let now = unix_now()
-    let names: Vec<str> = []
-    let joined: Vec<mp.store.Contact> = []
+/// Shows new messages, or only announces them when waiting; returns how many.
+priv fn deliver(home: str, me: [u8; 32], contents: Vec<str>, wait: bool) -> u64
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { mp.store.Stop } {
     std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) {
-        names = confirm(home, me, contents)?
-        joined = accept_hellos(home, me, contents, now)?
+        if wait { announce(home, me, contents)? } else { show_new(home, me, contents)? }
     } catch {
         std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
         mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
     }
-    for c in joined {
-        // If this is lost, the first message you send them confirms it too.
-        let _ = try { post(me, c.name, c.key, .Welcome, "")? } catch { mp.store.Stop { .. } => 0 }
-        if !names.contains(c.name) { names.push(c.name.clone()) }
+}
+
+/// Runs the pop-ups for new requests unless another `mp` is showing one right now.
+priv fn ask_once(home: str, me: [u8; 32], contents: Vec<str>, mut asked: Set<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { mp.store.Stop } {
+    if requests(home, me, contents, asked)?.is_empty() { return [] }
+    std.sys.Fs.with_lock(std.path.join(home, "asking"), .ExclusiveNonBlocking) { ask_requests(home, me, contents, mut asked)? } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .WouldBlock) { fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() }) }
+            []
+        }
+        mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
     }
-    names
 }
 
 /// A message and what you call its sender.
@@ -293,24 +349,25 @@ priv fn fetch_all(me: [u8; 32], since: Vec<i64>) -> Mail
 }
 
 priv fn inbox(home: str, me: [u8; 32], wait: bool)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
     fails { mp.store.Stop } {
     // One starting point per relay, so a relay that was down is read in full once it is back.
     let since = all_since()
+    let asked: Set<str> = Set.new()
     let warned = false
     loop {
         let started = unix_now()
         let mail = fetch_all(me, since)
         for i in 0..RELAYS.len() { if mail.reached[i] { since[i] = started - SKEW } }
-        let joined = connect(home, me, mail.contents)?
+        let joined = settle(home, me, mail.contents)?
         for name in joined { print("${mp.message.ICON} $name is connected\n\n")? }
-        let shown = std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) {
-            if wait { announce(home, me, mail.contents)? } else { show_new(home, me, mail.contents)? }
-        } catch {
-            std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
-            mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
-        }
-        if shown > 0 || joined.len() > 0 { return }
+        let shown = deliver(home, me, mail.contents, wait)?
+        if wait && (shown > 0 || joined.len() > 0) { return }
+        // Messages come first, so a stranger's request cannot hold them up.
+        let accepted = ask_once(home, me, mail.contents, mut asked)?
+        for name in accepted { print("${mp.message.ICON} $name is connected\n\n")? }
+        if accepted.len() > 0 { shown += deliver(home, me, mail.contents, wait)? }
+        if shown > 0 || joined.len() > 0 || accepted.len() > 0 { return }
         let reached = mail.reached.contains(true)
         if !wait {
             if !reached { fail mp.store.Stop { why: "no relay could be reached${mail.errors}" } }
@@ -335,7 +392,7 @@ pub fn main() -> u8 {
             }
             let usage_ok = match command {
                 "" => true
-                "trust" => args.len() == 2 || args.len() == 3
+                "trust" => args.len() == 3
                 "send" => args.len() == 2
                 "update" => args.len() == 1
                 "inbox" => args.len() == 1 || (args.len() == 2 && args[1] == "--wait")
@@ -352,10 +409,10 @@ pub fn main() -> u8 {
             let home = mp.store.open_home()?
             let me = mp.store.secret_key(home)?
             match command {
-                "trust" => { if args.len() == 2 { invite(home, me, args[1])? } else { join(home, me, args[1], args[2])? } }
+                "trust" => trust(home, me, args[1], args[2])?
                 "send" => send(home, me, args[1])?
                 "inbox" => inbox(home, me, args.len() == 2)?
-                _ => status(home)?
+                _ => status(home, me)?
             }
             mp.update.notice(home, unix_now())
             0
