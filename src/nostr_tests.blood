@@ -1,0 +1,18 @@
+namespace mp.nostr
+
+test "event ids hash the NIP-01 array" {
+    let secret: [u8; 32] = [7u8; 32]
+    let aux: [u8; 32] = [0u8; 32]
+    let e = Event.signed(secret, aux, 1700000000, 1700003600, "ab", "aGk=")?
+    let want = std.crypto.sha256("[0,\"${e.pubkey}\",1700000000,7368,[[\"p\",\"ab\"],[\"expiration\",\"1700003600\"]],\"aGk=\"]")
+    assert e.id == std.enc.hex_str(want)
+}
+
+test "relay replies" {
+    assert Reply.parse(r#"["OK","1f",false,"blocked: no"]"#) == Reply.Ok { id: "1f", accepted: false, why: "blocked: no" }
+    assert Reply.parse(r#"["EOSE","mp"]"#) == Reply.EndOfStored("mp")
+    assert Reply.parse(r#"["EVENT","mp",{"id":"1","content":"aGk="}]"#) == Reply.Event { sub: "mp", content: "aGk=" }
+    assert Reply.parse(r#"["CLOSED","mp","auth-required: x"]"#) == Reply.Closed { sub: "mp", why: "auth-required: x" }
+    assert Reply.parse(r#"["AUTH","challenge"]"#) == Reply.Other
+    assert Reply.parse("not json") == Reply.Other
+}

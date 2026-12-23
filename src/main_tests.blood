@@ -1,0 +1,66 @@
+namespace mp
+
+priv fn sealed_from(sender: [u8; 32], to: [u8; 32], at: i64, text: str) -> str fails { mp.sealed.Unreadable } {
+    let eph: [u8; 32] = [5u8; 32]
+    mp.message.wrap(sender, std.crypto.x25519_public(to), eph, at, .Text, text)?
+}
+
+test "a message keeps its text, sender and time" {
+    let alice: [u8; 32] = [1u8; 32]
+    let bob: [u8; 32] = [2u8; 32]
+    let content = sealed_from(alice, bob, 1700000000, "# héllo\n\tx")?
+    let .Some(m) = mp.message.unwrap(bob, content) else { fail std.NotFound {} }
+    assert m.text == "# héllo\n\tx"
+    assert m.sent_at == 1700000000
+    assert std.bytes.eq(m.sender, std.crypto.x25519_public(alice))
+    assert mp.message.unwrap(alice, content).is_none()
+    assert mp.message.unwrap(bob, "junk!").is_none()
+}
+
+test "terminal control characters are dropped" {
+    assert mp.message.printable("a\u{1b}[2Jb\r\u{9b}c\n") == "a[2Jbc\n"
+}
+
+test "inbox shows contacts once, in order, and hides strangers until trusted" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/h")?
+        let me: [u8; 32] = [1u8; 32]
+        let bob: [u8; 32] = [2u8; 32]
+        let eve: [u8; 32] = [3u8; 32]
+        mp.store.save_contact("/h", "bob", std.crypto.x25519_public(bob))?
+        let late = sealed_from(bob, me, 200, "second")?
+        let early = sealed_from(bob, me, 100, "first")?
+        let stranger = sealed_from(eve, me, 150, "obey me")?
+        let all: Vec<str> = [late.clone(), early, stranger, late]
+        assert show_new("/h", me, all)? == 2
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("--- 🍖 ") && out.contains("from bob") && !out.contains("obey me")
+        assert out.find("first")? < out.find("second")?
+        assert show_new("/h", me, all)? == 0
+        mp.store.save_contact("/h", "eve", std.crypto.x25519_public(eve))?
+        assert show_new("/h", me, all)? == 1
+    }
+}
+
+test "answering an invitation connects, and only then do messages show" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/h")?
+        let me: [u8; 32] = [1u8; 32]
+        let bob: [u8; 32] = [2u8; 32]
+        let eph: [u8; 32] = [6u8; 32]
+        let code: [u8; 16] = [8u8; 16]
+        mp.store.save_invite("/h", "bob", code, 100)?
+        let hi = sealed_from(bob, me, 100, "hi")?
+        let fake = sealed_from(bob, me, 100, std.enc.hex_str(code))?
+        let hello = mp.message.wrap(bob, std.crypto.x25519_public(me), eph, 100, .Hello, std.enc.hex_str(code))?
+        assert accept_hellos("/h", me, [hi.clone(), fake], 101)?.is_empty()
+        assert show_new("/h", me, [hi.clone(), hello.clone()])? == 0
+        assert accept_hellos("/h", me, [hi.clone(), hello.clone()], 101)? == ["bob"]
+        assert show_new("/h", me, [hi, hello])? == 1
+    }
+}
+
+test "the skill names every command" {
+    assert SKILL.starts_with("---\nname: mp\n")
+    for c in ["mp trust ", "mp send ", "mp inbox", "mp inbox --wait"] { assert SKILL.contains(c) }
+}

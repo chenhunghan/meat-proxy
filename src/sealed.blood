@@ -1,0 +1,96 @@
+/// End-to-end encryption: one-way `Noise_X_25519_ChaChaPoly_SHA256` messages.
+///
+/// Only the recipient can open a message, and opening it proves which key sent it. There is no
+/// forward secrecy: whoever steals the recipient's secret key can read old messages.
+namespace mp.sealed
+
+const PROTOCOL: [u8; 31] = b"Noise_X_25519_ChaChaPoly_SHA256"
+const TAG: u64 = 16
+/// Ephemeral key, sealed sender key, payload tag.
+pub const OVERHEAD: u64 = 96
+
+/// The message was not sealed for this key, or it was changed on the way.
+@derive(Copy)
+pub struct Unreadable {}
+
+pub struct Opened { pub sender: [u8; 32], pub text: std.bytes.Bytes }
+
+priv struct State { ck: [u8; 32], h: [u8; 32], k: [u8; 32] }
+
+priv fn start(prologue: [u8], recipient: [u8; 32]) -> State {
+    let h: [u8; 32] = [0u8; 32]
+    for i in 0..PROTOCOL.len() { h[i] = PROTOCOL[i] }
+    let st = State { ck: h, h, k: [0u8; 32] }
+    mix_hash(mut st, prologue)
+    mix_hash(mut st, recipient)
+    st
+}
+
+priv fn mix_hash(mut st: State, data: [u8]) {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(st.h)
+    buf.push_bytes(data)
+    st.h = std.crypto.sha256(buf)
+}
+
+priv fn mix_key(mut st: State, secret: [u8; 32], public: [u8; 32]) fails { Unreadable } {
+    let shared = std.crypto.x25519_shared(secret, public) catch { std.crypto.X25519Error.LowOrderPoint => fail Unreadable {} }
+    let prk: [u8; 32] = [0u8; 32]
+    std.crypto.hkdf_sha256_extract_into(st.ck, shared, mut prk)
+    let okm = std.crypto.hkdf_sha256_expand(prk, b"", 64) catch { _ => fail Unreadable {} }
+    for i in 0..32 {
+        st.ck[i] = okm[i]
+        st.k[i] = okm[i + 32]
+    }
+}
+
+// Every key in this pattern encrypts exactly one thing, so the nonce is always zero.
+const NONCE: [u8; 12] = [0u8; 12]
+
+priv fn encrypt(mut st: State, plain: [u8], mut out: std.bytes.Bytes) fails { Unreadable } {
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(st.k, NONCE, st.h, plain, mut sealed) catch { _ => fail Unreadable {} }
+    mix_hash(mut st, sealed)
+    out.push_bytes(sealed)
+}
+
+priv fn decrypt(mut st: State, sealed: [u8]) -> std.bytes.Bytes fails { Unreadable } {
+    let plain = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(st.k, NONCE, st.h, sealed, mut plain) catch { _ => fail Unreadable {} }
+    mix_hash(mut st, sealed)
+    plain
+}
+
+priv fn array32(xs: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = xs[i] }
+    out
+}
+
+/// Seals `text` from the owner of `sender` to `recipient`. `ephemeral` must be 32 fresh random
+/// bytes, never reused.
+pub fn seal(sender: [u8; 32], recipient: [u8; 32], ephemeral: [u8; 32], prologue: [u8], text: [u8]) -> std.bytes.Bytes fails { Unreadable } {
+    let st = start(prologue, recipient)
+    let out = std.bytes.Bytes.with_capacity(text.len() + OVERHEAD)
+    let e_pub = std.crypto.x25519_public(ephemeral)
+    out.push_bytes(e_pub)
+    mix_hash(mut st, e_pub)
+    mix_key(mut st, ephemeral, recipient)?
+    encrypt(mut st, std.crypto.x25519_public(sender), mut out)?
+    mix_key(mut st, sender, recipient)?
+    encrypt(mut st, text, mut out)?
+    out
+}
+
+/// Opens a message sealed for the owner of `secret`, returning the proven sender key.
+pub fn open(secret: [u8; 32], prologue: [u8], sealed: [u8]) -> Opened fails { Unreadable } {
+    if sealed.len() < OVERHEAD { fail Unreadable {} }
+    let st = start(prologue, std.crypto.x25519_public(secret))
+    let e_pub = array32(sealed[0..32])
+    mix_hash(mut st, e_pub)
+    mix_key(mut st, secret, e_pub)?
+    let sender = array32(decrypt(mut st, sealed[32..64 + TAG])?.view_of())
+    mix_key(mut st, secret, sender)?
+    let text = decrypt(mut st, sealed[64 + TAG..])?
+    Opened { sender, text }
+}

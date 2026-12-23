@@ -1,0 +1,140 @@
+/// BIP-340 Schnorr signing over secp256k1, the signature Nostr relays require on every event.
+///
+/// NOT constant time: only sign with a throwaway key made for one event. Message secrecy and
+/// sender identity never depend on this file; they come from `mp.sealed`.
+namespace mp.schnorr
+
+const P: uint.U256 = uint.U256 { limbs: [0xffff_fffe_ffff_fc2fu64, 0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64] }
+const N: uint.U256 = uint.U256 { limbs: [0xbfd2_5e8c_d036_4141u64, 0xbaae_dce6_af48_a03bu64, 0xffff_ffff_ffff_fffeu64, 0xffff_ffff_ffff_ffffu64] }
+const GX: uint.U256 = uint.U256 { limbs: [0x59f2_815b_16f8_1798u64, 0x029b_fcdb_2dce_28d9u64, 0x55a0_6295_ce87_0b07u64, 0x79be_667e_f9dc_bbacu64] }
+const GY: uint.U256 = uint.U256 { limbs: [0x9c47_d08f_fb10_d4b8u64, 0xfd17_b448_a685_5419u64, 0x5da4_fbfc_0e11_08a8u64, 0x483a_da77_26a3_c465u64] }
+
+/// The secret key is zero or not below the curve order.
+@derive(Copy)
+pub struct BadKey {}
+
+/// Jacobian coordinates; `z == 0` is the point at infinity.
+@derive(Copy)
+priv struct Point { x: uint.U256, y: uint.U256, z: uint.U256 }
+
+@derive(Copy)
+priv struct Affine { x: uint.U256, y: uint.U256 }
+
+priv fn add_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
+    let (sum, carry) = a.overflowing_add(b)
+    if carry || sum.ge(m) { sum.wrapping_sub(m) } else { sum }
+}
+
+priv fn sub_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
+    let (diff, borrow) = a.overflowing_sub(b)
+    if borrow { diff.wrapping_add(m) } else { diff }
+}
+
+priv fn mul_mod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
+    let wide = a.mul_wide(b)
+    // `m` is always P or N, so the remainder exists.
+    let r = wide.rem(m.to_u512()) catch { std.DivByZero { .. } => uint.U512.from_u64(0) }
+    r.low_u256()
+}
+
+priv fn inverse(a: uint.U256) -> uint.U256 {
+    let exp = P.wrapping_sub(uint.U256.from_u64(2))
+    let acc = uint.U256.ONE
+    for i in 0..256 {
+        acc = mul_mod(acc, acc, P)
+        if exp.bit(255 - i) { acc = mul_mod(acc, a, P) }
+    }
+    acc
+}
+
+priv fn double(p: Point) -> Point {
+    let yy = mul_mod(p.y, p.y, P)
+    let xyy = mul_mod(p.x, yy, P)
+    let s = add_mod(xyy, xyy, P)
+    s = add_mod(s, s, P)
+    let xx = mul_mod(p.x, p.x, P)
+    let m = add_mod(add_mod(xx, xx, P), xx, P)
+    let x = sub_mod(mul_mod(m, m, P), add_mod(s, s, P), P)
+    let y4 = mul_mod(yy, yy, P)
+    for _ in 0..3 { y4 = add_mod(y4, y4, P) }
+    let y = sub_mod(mul_mod(m, sub_mod(s, x, P), P), y4, P)
+    let yz = mul_mod(p.y, p.z, P)
+    Point { x, y, z: add_mod(yz, yz, P) }
+}
+
+/// `p + G`. Callers never pass `p == G` or `p == -G`: the ladder below adds G only to an even
+/// multiple of G smaller than the curve order.
+priv fn add_g(p: Point) -> Point {
+    if p.z.is_zero() { return Point { x: GX, y: GY, z: uint.U256.ONE } }
+    let zz = mul_mod(p.z, p.z, P)
+    let u = mul_mod(GX, zz, P)
+    let s = mul_mod(GY, mul_mod(zz, p.z, P), P)
+    let h = sub_mod(u, p.x, P)
+    let r = sub_mod(s, p.y, P)
+    let hh = mul_mod(h, h, P)
+    let hhh = mul_mod(hh, h, P)
+    let v = mul_mod(p.x, hh, P)
+    let x = sub_mod(sub_mod(mul_mod(r, r, P), hhh, P), add_mod(v, v, P), P)
+    let y = sub_mod(mul_mod(r, sub_mod(v, x, P), P), mul_mod(p.y, hhh, P), P)
+    Point { x, y, z: mul_mod(p.z, h, P) }
+}
+
+priv fn mul_g(k: uint.U256) -> Affine {
+    let acc = Point { x: uint.U256.ONE, y: uint.U256.ONE, z: uint.U256.ZERO }
+    for i in 0..256 {
+        acc = double(acc)
+        if k.bit(255 - i) { acc = add_g(acc) }
+    }
+    let zi = inverse(acc.z)
+    let zi2 = mul_mod(zi, zi, P)
+    Affine { x: mul_mod(acc.x, zi2, P), y: mul_mod(acc.y, mul_mod(zi2, zi, P), P) }
+}
+
+priv fn tagged(tag: str, a: [u8], b: [u8], c: [u8]) -> [u8; 32] {
+    let th = std.crypto.sha256(tag)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(th)
+    buf.push_bytes(th)
+    buf.push_bytes(a)
+    buf.push_bytes(b)
+    buf.push_bytes(c)
+    std.crypto.sha256(buf)
+}
+
+priv fn reduce_n(x: [u8; 32]) -> uint.U256 {
+    let v = uint.U256.from_be_bytes(x)
+    if v.ge(N) { v.wrapping_sub(N) } else { v }
+}
+
+priv fn scalar(secret: [u8; 32]) -> uint.U256 fails { BadKey } {
+    let d = uint.U256.from_be_bytes(secret)
+    if d.is_zero() || d.ge(N) { fail BadKey {} }
+    d
+}
+
+/// The 32-byte x-only public key of `secret`.
+pub fn public_key(secret: [u8; 32]) -> [u8; 32] fails { BadKey } {
+    mul_g(scalar(secret)?).x.to_be_bytes()
+}
+
+/// Signs a 32-byte `msg`; `aux` is fresh randomness.
+pub fn sign(secret: [u8; 32], msg: [u8; 32], aux: [u8; 32]) -> [u8; 64] fails { BadKey } {
+    let d0 = scalar(secret)?
+    let pub_point = mul_g(d0)
+    let d = if pub_point.y.is_odd() { N.wrapping_sub(d0) } else { d0 }
+    let px = pub_point.x.to_be_bytes()
+    let masked = d.bit_xor(uint.U256.from_be_bytes(tagged("BIP0340/aux", aux, b"", b""))).to_be_bytes()
+    let k0 = reduce_n(tagged("BIP0340/nonce", masked, px, msg))
+    if k0.is_zero() { fail BadKey {} }
+    let r = mul_g(k0)
+    let k = if r.y.is_odd() { N.wrapping_sub(k0) } else { k0 }
+    let rx = r.x.to_be_bytes()
+    let e = reduce_n(tagged("BIP0340/challenge", rx, px, msg))
+    let s = add_mod(k, mul_mod(e, d, N), N).to_be_bytes()
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..32 {
+        out[i] = rx[i]
+        out[i + 32] = s[i]
+    }
+    out
+}

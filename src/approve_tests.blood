@@ -1,0 +1,32 @@
+namespace mp.approve
+
+test "each change asks its own question" {
+    let new = Ask.trust("bob", false, .None)
+    assert new.title == "Trust bob?" && new.action == "Trust" && !new.alarming
+    assert new.detail == "This lets bob message your agents."
+    let moved = Ask.trust("bob", true, .None)
+    assert moved.title == "Replace bob?" && moved.action == "Replace" && moved.alarming
+    let renamed = Ask.trust("bob", false, .Some("rob"))
+    assert renamed.title == "Rename rob to bob?" && renamed.action == "Rename"
+    assert Ask.trust("bob", true, .Some("rob")).detail.contains("also removes rob")
+}
+
+test "windows text stays on one script line" {
+    let args = windows(Ask.trust("bob", false, .None)).args
+    let script = args[args.len() - 1]
+    assert !script.contains("\n") && script.contains("Trust bob?`n`nThis lets")
+}
+
+test "an unanswered alert is a no, and a missing tool is reported" {
+    provide { std.sys.SystemProcess } {
+        let slow = std.sys.command("/bin/sleep")
+        std.sys.arg(mut slow, "5")
+        std.sys.timeout(mut slow, 100_000_000)
+        assert run(slow, 0, "", 0) == Answer.No
+        assert run(std.sys.command("/nonexistent/zenity"), 0, "", 0) == Answer.Missing
+        let quick = std.sys.command("/usr/bin/true")
+        assert run(quick, 0, "", 0) == Answer.Yes
+        assert run(quick, 0, "", 60_000) == Answer.No
+        assert run(quick, 0, "approved", 0) == Answer.No
+    }
+}

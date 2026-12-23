@@ -1,0 +1,232 @@
+/// What `mp` keeps on disk: your secret key, your contacts, and which messages you have seen.
+namespace mp.store
+
+/// How long the line you send someone stays usable.
+pub const INVITE_SECONDS: i64 = 7 * 86_400
+
+/// Something went wrong that the person running `mp` should read.
+pub struct Stop { pub why: str }
+
+pub struct Contact { pub name: str, pub key: [u8; 32] }
+
+/// Someone you approved who has not answered yet. Whoever answers with `code` becomes `name`.
+pub struct Invite { pub name: str, pub code: [u8; 16], pub made_at: i64 }
+
+pub fn io_stop(e: std.sys.IoError) -> Stop { Stop { why: "cannot use ${e.path}: ${std.text.show(e.kind)}" } }
+
+/// Bytes as one copyable word: `mp1`, then the bytes and a 4-byte checksum in base32.
+priv fn word(data: [u8]) -> str {
+    let sum_input = std.bytes.Bytes.new()
+    sum_input.push_str("mp/0 word")
+    sum_input.push_bytes(data)
+    let sum = std.crypto.sha256(sum_input)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(data)
+    buf.push_bytes(sum[0..4])
+    "mp1${std.text.ascii_lower_str(std.enc.base32_str(buf, .StandardNoPad))}"
+}
+
+priv fn unword(text: str, len: u64) -> Vec<u8> fails { Stop } {
+    let bad = Stop { why: "that code is not complete; copy the whole line again" }
+    if !text.starts_with("mp1") { fail bad }
+    let upper = std.bytes.Bytes.new()
+    for i in 3..text.len() { upper.push_byte(std.text.ascii_upper(text.byte(i))) }
+    let raw = std.enc.base32_decode_vec(upper, .StandardNoPad) catch { std.Malformed { .. } => fail bad }
+    if raw.len() != len + 4 { fail bad }
+    raw.truncate(len)
+    if word(raw) != text { fail bad }
+    raw
+}
+
+/// The code in the line you send: your public key and the one-time code.
+pub fn invite_word(key: [u8; 32], code: [u8; 16]) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(key)
+    buf.push_bytes(code)
+    word(buf)
+}
+
+@derive(Copy)
+pub struct Invitation { pub key: [u8; 32], pub code: [u8; 16] }
+
+pub fn parse_invite_word(text: str) -> Invitation fails { Stop } {
+    let raw = unword(text, 48)?
+    let out = Invitation { key: [0u8; 32], code: [0u8; 16] }
+    for i in 0..32 { out.key[i] = raw[i] }
+    for i in 0..16 { out.code[i] = raw[i + 32] }
+    out
+}
+
+priv fn parse_key(text: str) -> [u8; 32] fails { Stop } {
+    let raw = unword(text, 32)?
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = raw[i] }
+    key
+}
+
+/// Your login name as a contact name, to suggest to the other person.
+pub fn own_name() -> str needs { std.sys.Env } {
+    let login = match std.sys.Env.var("USER") {
+        .Some(v) => v.clone()
+        .None => match std.sys.Env.var("USERNAME") { .Some(v) => v.clone(), .None => "" }
+    }
+    let name = std.bytes.Bytes.new()
+    for i in 0..login.len() {
+        let c = std.text.ascii_lower(login.byte(i))
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) && name.len() < 32 { name.push_byte(c) }
+    }
+    if name.is_empty() { "friend" } else { name.to_str() ?? "friend" }
+}
+
+/// Names go into file lines, prompts and shell commands, so they stay plain.
+pub fn check_name(name: str) fails { Stop } {
+    let ok = name.len() > 0 && name.len() <= 32
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { ok = false }
+    }
+    if !ok || name.starts_with("-") { fail Stop { why: "a contact name is 1 to 32 lowercase letters, digits or dashes" } }
+}
+
+/// The `mp` directory, created private to you when missing.
+pub fn open_home() -> str needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let home = match std.sys.Env.var("MP_HOME") {
+        .Some(dir) => dir.clone()
+        .None => {
+            let .Some(user) = std.sys.home_dir() else { fail Stop { why: "HOME is not set" } }
+            std.path.join(user, ".config/mp")
+        }
+    }
+    try {
+        if !std.sys.Fs.exists(home)? {
+            std.sys.Fs.make_dir_all(std.path.parent(home) ?? "/")?
+            std.sys.Fs.create_dir_mode(home, 0o700)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => { if !(kind is .Exists) { fail io_stop(std.sys.IoError { kind, path: path.clone() }) } }
+    }
+    home
+}
+
+/// Your secret key, created on first use. A damaged file is an error, never replaced.
+pub fn secret_key(home: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { Stop } {
+    let path = std.path.join(home, "key")
+    let damaged = Stop { why: "$path is damaged; restore it from a backup, or move it away to get a new identity" }
+    let text = try {
+        std.sys.Fs.with_lock(lock_path(home), .Exclusive) { load_or_create_key(path)? }?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail io_stop(std.sys.IoError { kind, path: at.clone() })
+        std.Malformed { .. } => fail damaged
+        std.os.Errno { .. } => fail Stop { why: "the system gave no randomness" }
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let len = std.enc.hex_decode(text.trim(), mut key) catch { std.Malformed { .. } => 0 }
+    if len != 32 { fail damaged }
+    key
+}
+
+priv fn load_or_create_key(path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    if std.sys.Fs.exists(path)? { return std.sys.Fs.read_text(path)? }
+    let text = "${std.enc.hex_str(std.sys.Random.bytes(32)?)}\n"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    text
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: at } => {
+            if !(kind is .NotFound) { fail io_stop(std.sys.IoError { kind, path: at.clone() }) }
+            ""
+        }
+        std.Malformed { .. } => fail Stop { why: "$path is not text" }
+    }
+}
+
+pub fn contacts(home: str) -> Vec<Contact> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<Contact> = []
+    for line in read_or_empty(std.path.join(home, "contacts"))?.lines() {
+        if line.trim().is_empty() { continue }
+        let parts = line.trim().split(" ")
+        if parts.len() != 2 { fail Stop { why: "the contacts file has a bad line: $line" } }
+        check_name(parts[0])?
+        out.push(Contact { name: parts[0].clone(), key: parse_key(parts[1])? })
+    }
+    out
+}
+
+/// The file to lock while reading and changing the others.
+pub fn lock_path(home: str) -> str { std.path.join(home, "lock") }
+
+/// Saves a contact, replacing any with the same name or key. Call it holding the lock.
+pub fn save_contact(home: str, name: str, key: [u8; 32]) needs { std.sys.Fs } fails { Stop } {
+    let text: str = ""
+    for c in contacts(home)? {
+        if c.name != name && !std.bytes.eq(c.key, key) { text.push("${c.name} ${word(c.key)}\n") }
+    }
+    text.push("$name ${word(key)}\n")
+    std.sys.Fs.write_atomic(std.path.join(home, "contacts"), text) catch { e => fail io_stop(e) }
+}
+
+/// Invitations that can still be answered at `now`.
+pub fn invites(home: str, now: i64) -> Vec<Invite> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<Invite> = []
+    let bad = Stop { why: "the invites file is damaged; delete it and run mp trust again" }
+    for line in read_or_empty(std.path.join(home, "invites"))?.lines() {
+        let parts = line.split(" ")
+        if parts.len() != 3 { fail bad }
+        let code: [u8; 16] = [0u8; 16]
+        let made_at: i64 = 0
+        let len: u64 = 0
+        try {
+            len = std.enc.hex_decode(parts[1], mut code)?
+            made_at = std.num.parse_i64(parts[2])?
+        } catch { std.Malformed { .. } | std.Overflow { .. } => { len = 0 } }
+        if len != 16 { fail bad }
+        if now - made_at < INVITE_SECONDS { out.push(Invite { name: parts[0].clone(), code, made_at }) }
+    }
+    out
+}
+
+priv fn write_invites(home: str, all: Vec<Invite>) needs { std.sys.Fs } fails { Stop } {
+    let text: str = ""
+    for i in all { text.push("${i.name} ${std.enc.hex_str(i.code)} ${i.made_at}\n") }
+    std.sys.Fs.write_atomic(std.path.join(home, "invites"), text) catch { e => fail io_stop(e) }
+}
+
+/// Remembers an approved invitation, replacing an older one for `name`. Call it holding the lock.
+pub fn save_invite(home: str, name: str, code: [u8; 16], now: i64) needs { std.sys.Fs } fails { Stop } {
+    let all: Vec<Invite> = []
+    for i in invites(home, now)? { if i.name != name { all.push(i.clone()) } }
+    all.push(Invite { name: name.clone(), code, made_at: now })
+    write_invites(home, all)?
+}
+
+/// Turns the invitation that `code` answers into a contact, once. Call it holding the lock.
+pub fn accept(home: str, key: [u8; 32], code: [u8], now: i64) -> Option<str> needs { std.sys.Fs } fails { Stop } {
+    let left: Vec<Invite> = []
+    let name: Option<str> = .None
+    for i in invites(home, now)? {
+        if name.is_none() && std.crypto.ct_eq(i.code, code) { name = .Some(i.name.clone()) } else { left.push(i.clone()) }
+    }
+    if name is .Some(n) {
+        save_contact(home, n, key)?
+        write_invites(home, left)?
+    }
+    name
+}
+
+pub fn seen(home: str) -> Set<str> needs { std.sys.Fs } fails { Stop } {
+    let out: Set<str> = Set.new()
+    for line in read_or_empty(std.path.join(home, "seen"))?.lines() { let _ = out.insert(line.clone()) }
+    out
+}
+
+pub fn mark_seen(home: str, ids: str) needs { std.sys.Fs } fails { Stop } {
+    try {
+        let fd = std.sys.Fs.open(std.path.join(home, "seen"), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, ids)?
+    } catch { e => fail io_stop(e) }
+}

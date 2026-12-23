@@ -1,0 +1,117 @@
+/// The part of the Nostr relay protocol `mp` needs: publish one event, fetch a mailbox.
+/// https://github.com/nostr-protocol/nips/blob/master/01.md
+namespace mp.nostr
+
+/// A regular event kind, which relays store. Not registered to any other use we know of.
+pub const KIND: u64 = 7368
+
+pub struct Event {
+    pub id: str
+    pub pubkey: str
+    pub created_at: i64
+    pub mailbox: str
+    /// Unix time after which relays may delete the event (NIP-40).
+    pub expires_at: i64
+    pub content: str
+    pub sig: str
+}
+
+@derive(Eq, Show)
+pub enum Reply {
+    Event { sub: str, content: str }
+    Ok { id: str, accepted: bool, why: str }
+    EndOfStored { sub: str }
+    Closed { sub: str, why: str }
+    Other
+}
+
+pub enum RelayError {
+    Connection { why: str }
+    Rejected { why: str }
+    Timeout
+}
+
+priv fn write_tags(mut w: std.json.Writer, mailbox: str, expires_at: i64) {
+    w.begin_array()
+    w.begin_array()
+    w.str("p")
+    w.str(mailbox)
+    w.end_array()
+    w.begin_array()
+    w.str("expiration")
+    w.str("$expires_at")
+    w.end_array()
+    w.end_array()
+}
+
+/// Builds and signs an event with the throwaway key `secret`.
+pub fn Event.signed(secret: [u8; 32], aux: [u8; 32], created_at: i64, expires_at: i64, mailbox: str, content: str) -> Event fails { mp.schnorr.BadKey } {
+    let pubkey = std.enc.hex_str(mp.schnorr.public_key(secret)?)
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.u64(0)
+    w.str(pubkey)
+    w.i64(created_at)
+    w.u64(KIND)
+    write_tags(mut w, mailbox, expires_at)
+    w.str(content)
+    w.end_array()
+    let id = std.crypto.sha256(w.finish_bytes())
+    let sig = std.enc.hex_str(mp.schnorr.sign(secret, id, aux)?)
+    Event { id: std.enc.hex_str(id), pubkey, created_at, mailbox: mailbox.clone(), expires_at, content: content.clone(), sig }
+}
+
+pub fn publish_text(e: Event) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.str("EVENT")
+    w.begin_object()
+    w.field_str("id", e.id)
+    w.field_str("pubkey", e.pubkey)
+    w.field_i64("created_at", e.created_at)
+    w.field_u64("kind", KIND)
+    w.key("tags")
+    write_tags(mut w, e.mailbox, e.expires_at)
+    w.field_str("content", e.content)
+    w.field_str("sig", e.sig)
+    w.end_object()
+    w.end_array()
+    w.finish()
+}
+
+pub fn fetch_text(sub: str, mailbox: str, since: i64, limit: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.str("REQ")
+    w.str(sub)
+    w.begin_object()
+    w.key("kinds")
+    w.begin_array()
+    w.u64(KIND)
+    w.end_array()
+    w.key("#p")
+    w.begin_array()
+    w.str(mailbox)
+    w.end_array()
+    w.field_i64("since", since)
+    w.field_u64("limit", limit)
+    w.end_object()
+    w.end_array()
+    w.finish()
+}
+
+/// Reads one relay message. Relays are untrusted, so anything malformed is `.Other`.
+pub fn Reply.parse(text: str) -> Reply {
+    try { parse_reply(text)? } catch { std.json.Bad { .. } => .Other }
+}
+
+priv fn parse_reply(text: str) -> Reply fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    match c.index(0)?.as_str()? {
+        "EVENT" => .Event { sub: c.index(1)?.as_str()?, content: c.index(2)?.field("content")?.as_str()? }
+        "OK" => .Ok { id: c.index(1)?.as_str()?, accepted: c.index(2)?.as_bool()?, why: c.index(3)?.as_str()? }
+        "EOSE" => .EndOfStored(c.index(1)?.as_str()?)
+        "CLOSED" => .Closed { sub: c.index(1)?.as_str()?, why: c.index(2)?.as_str()? }
+        _ => .Other
+    }
+}

@@ -1,0 +1,88 @@
+# Tests every push on every platform. release-please keeps a release PR open; merging it makes a
+# draft release, which goes public only once every build has passed and been attached.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.19
+  # Run on any CPU of the architecture, not just recent ones.
+  BLOOD_CPU: generic
+
+jobs:
+  release-please:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+
+  build:
+    needs: release-please
+    # Pull requests skip release-please but still build.
+    if: ${{ !cancelled() && !failure() }}
+    strategy:
+      matrix:
+        # Linux builds on the older image, so they also run on older systems.
+        include:
+          - { os: macos-26, target: macos-arm64 }
+          - { os: ubuntu-24.04, target: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/blood.sh"
+          sh "$RUNNER_TEMP/blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood test
+      - run: blood check
+      - run: blood build -o mp
+      - name: Package and try the installer
+        run: |
+          mkdir dist
+          tar -czf "dist/mp-${{ matrix.target }}.tar.gz" mp
+          cd dist
+          if command -v sha256sum; then sha256sum ./*.tar.gz; else shasum -a 256 ./*.tar.gz; fi | sed 's|\./||' > SHA256SUMS
+          MP_RELEASE="file://$PWD" MP_BIN="$RUNNER_TEMP/bin" sh ../install.sh
+          rm SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mp-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [release-please, build]
+    if: ${{ !cancelled() && !failure() && needs.release-please.outputs.created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach the builds and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag }}
+        run: |
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          gh release upload "$TAG" dist/* install.sh --clobber
+          gh release edit "$TAG" --draft=false --latest

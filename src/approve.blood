@@ -1,0 +1,138 @@
+/// The native alert that lets the person at the screen approve a change to their contacts.
+///
+/// Every string here is a constant or a checked contact name, so nothing in it needs
+/// escaping for the tools below.
+namespace mp.approve
+
+const SECONDS: u64 = 60
+
+/// A short question, one plain sentence of consequence, and a button that names the action.
+@derive(Eq, Show)
+pub struct Ask {
+    pub title: str
+    pub detail: str
+    pub action: str
+    /// Something the person already set up will change, so the alert should stand out.
+    pub alarming: bool = false
+}
+
+/// What to ask before trusting someone as `name`. `replaces` says `name` is someone else today;
+/// `old_name` is what you already call this same person.
+pub fn Ask.trust(name: str, replaces: bool, old_name: Option<str>) -> Ask {
+    if replaces {
+        let also = if old_name is .Some(old) { " This also removes $old." } else { "" }
+        return Ask {
+            title: "Replace $name?"
+            detail: "Only if $name asked you to reconnect.$also"
+            action: "Replace"
+            alarming: true
+        }
+    }
+    if old_name is .Some(old) {
+        return Ask { title: "Rename $old to $name?", detail: "They stay connected.", action: "Rename" }
+    }
+    Ask { title: "Trust $name?", detail: "This lets $name message your agents.", action: "Trust" }
+}
+
+priv fn command(program: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, SECONDS * 1_000_000_000)
+    cmd
+}
+
+/// Builds a standard macOS alert. Escape cancels and Return does nothing, so a stray key press
+/// while the alert appears cannot approve it.
+const MAC_ALERT: str = r#"
+ObjC.import('AppKit')
+function run(argv) {
+  const app = $.NSApplication.sharedApplication
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  const alert = $.NSAlert.alloc.init
+  alert.messageText = argv[0]
+  alert.informativeText = argv[1]
+  const icon = $.NSImage.alloc.initWithSize($.NSMakeSize(128, 128))
+  const font = $.NSDictionary.dictionaryWithObjectForKey($.NSFont.systemFontOfSize(100), $.NSFontAttributeName)
+  const meat = $(argv[4])
+  const box = meat.sizeWithAttributes(font)
+  icon.lockFocus
+  meat.drawAtPointWithAttributes($.NSMakePoint((128 - box.width) / 2, (128 - box.height) / 2), font)
+  icon.unlockFocus
+  alert.icon = icon
+  if (argv[3] === 'alarming') alert.alertStyle = $.NSAlertStyleCritical
+  alert.addButtonWithTitle(argv[2]).keyEquivalent = ''
+  alert.addButtonWithTitle('Cancel').keyEquivalent = '\u001b'
+  app.activateIgnoringOtherApps(true)
+  return alert.runModal == $.NSAlertFirstButtonReturn ? 'approved' : 'cancelled'
+}
+"#
+
+priv fn mac(ask: Ask) -> std.sys.Command {
+    let level = if ask.alarming { "alarming" } else { "normal" }
+    command("/usr/bin/osascript", ["-l", "JavaScript", "-e", MAC_ALERT, ask.title.clone(), ask.detail.clone(), ask.action.clone(), level, mp.message.ICON])
+}
+
+/// GNOME and other GTK desktops.
+priv fn zenity(ask: Ask) -> std.sys.Command {
+    command("/usr/bin/zenity", ["--question", "--no-markup", "--default-cancel", "--title=${mp.message.ICON} ${ask.title}", "--text=${ask.detail}", "--ok-label=${ask.action}", "--cancel-label=Cancel", "--timeout=$SECONDS"])
+}
+
+/// kdialog always makes the action its default button, so Return approves. An approval this soon
+/// after the alert opens is taken for a key the person was already typing.
+const KDE_TOO_SOON_MS: u64 = 1_500
+
+/// KDE Plasma.
+priv fn kdialog(ask: Ask) -> std.sys.Command {
+    command("/usr/bin/kdialog", ["--title", mp.message.ICON, "--warningcontinuecancel", "${ask.title}\n\n${ask.detail}", "--continue-label", ask.action.clone(), "--cancel-label", "Cancel"])
+}
+
+/// Windows: a message box. It cannot rename its buttons, so it asks a yes or no question;
+/// 308 is Yes/No (4), the warning icon (48) and No as the default (256).
+priv fn windows(ask: Ask) -> std.sys.Command {
+    let text = "${ask.title}\n\n${ask.detail}".replace("\n", "`n")
+    let script = "exit (New-Object -ComObject WScript.Shell).Popup(\"$text\", $SECONDS, [char]::ConvertFromUtf32(0x1F356), 308)"
+    command("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+}
+
+@derive(Copy, Eq, Show)
+priv enum Answer { Yes, No, Missing }
+
+priv fn run(cmd: std.sys.Command, yes_code: u8, yes_text: str, min_ms: u64) -> Answer needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => return if kind is .TimedOut { Answer.No } else { Answer.Missing }
+    }
+    if out.status is .Code(127) { return .Missing }
+    let yes = !out.timed_out && out.elapsed_ms >= min_ms && out.status == std.sys.Exit.Code(yes_code) && (yes_text.is_empty() || out.stdout.trim() == yes_text)
+    if yes { .Yes } else { .No }
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) { .Some(v) => v.clone(), .None => "" }
+}
+
+priv fn linux(ask: Ask) -> Answer needs { std.sys.Process, std.sys.Env } {
+    if env("DISPLAY").is_empty() && env("WAYLAND_DISPLAY").is_empty() { return .Missing }
+    let kde = env("XDG_CURRENT_DESKTOP").contains("KDE")
+    let first = if kde { run_kdialog(ask) } else { run_zenity(ask) }
+    if first != Answer.Missing { return first }
+    if kde { run_zenity(ask) } else { run_kdialog(ask) }
+}
+
+priv fn run_zenity(ask: Ask) -> Answer needs { std.sys.Process } { run(zenity(ask), 0, "", 0) }
+
+priv fn run_kdialog(ask: Ask) -> Answer needs { std.sys.Process } { run(kdialog(ask), 0, "", KDE_TOO_SOON_MS) }
+
+/// Shows the alert. Anything but a click on the action button is a no.
+pub fn approve(ask: Ask) -> bool needs { std.sys.Process, std.sys.Env } fails { mp.store.Stop } {
+    let answer = match std.os.target() {
+        .MacOs => run(mac(ask), 0, "approved", 0)
+        .Windows => run(windows(ask), 6, "", 0)
+        .Linux => linux(ask)
+        _ => Answer.Missing
+    }
+    match answer {
+        .Yes => true
+        .No => false
+        .Missing => fail mp.store.Stop { why: "could not show the approval alert; run this in a desktop session (Linux needs zenity or kdialog)" }
+    }
+}

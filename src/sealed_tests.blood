@@ -1,0 +1,40 @@
+namespace mp.sealed
+
+priv fn h32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.enc.hex_decode(s, mut out)?
+    out
+}
+
+// From https://github.com/mcginty/snow/blob/main/tests/vectors/cacophony.txt
+test "noise x published vector" {
+    let sender = h32("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1")?
+    let recipient = h32("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893")?
+    let ephemeral = h32("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a")?
+    let prologue = std.enc.hex_decode_vec("4a6f686e2047616c74")?
+    let text = std.enc.hex_decode_vec("4c756477696720766f6e204d69736573")?
+    let recipient_pub = std.crypto.x25519_public(recipient)
+    assert std.enc.hex_str(recipient_pub) == "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62"
+    let sealed = seal(sender, recipient_pub, ephemeral, prologue, text)?
+    assert std.enc.hex_str(sealed) == "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79446c15957a594079a5bdeae05d01e089fbb7cc6ea2ecfd209b941f73c9235213bc875f7283e9e17ebdac8112627915b455fdc3aaa6de60cb3c98302f370fdb03ea850b9b0cf22fec13e4dc0707245c8721"
+    let opened = open(recipient, prologue, sealed)?
+    assert std.enc.hex_str(opened.sender) == std.enc.hex_str(std.crypto.x25519_public(sender))
+    assert std.enc.hex_str(opened.text) == "4c756477696720766f6e204d69736573"
+}
+
+test "a wrong key, a changed byte or a short message does not open" {
+    let alice: [u8; 32] = [1u8; 32]
+    let bob: [u8; 32] = [2u8; 32]
+    let eve: [u8; 32] = [3u8; 32]
+    let eph: [u8; 32] = [4u8; 32]
+    let sealed = seal(alice, std.crypto.x25519_public(bob), eph, b"mp", "# hi")?.into_vec()
+    assert (try open(bob, b"mp", sealed)).is_ok()
+    assert (try open(eve, b"mp", sealed)).is_err()
+    assert (try open(bob, b"other", sealed)).is_err()
+    assert (try open(bob, b"mp", sealed[0..95])).is_err()
+    for i in 0..sealed.len() {
+        let bad = sealed.clone()
+        bad[i] = bad[i] ^ 1
+        assert (try open(bob, b"mp", bad)).is_err()
+    }
+}

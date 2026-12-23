@@ -1,0 +1,299 @@
+namespace mp
+
+const RELAYS: [str; 3] = ["wss://nos.lol", "wss://relay.primal.net", "wss://relay.damus.io"]
+const DAY: i64 = 86_400
+/// How long relays are asked to keep a message.
+const KEEP: i64 = 14 * DAY
+/// Clock differences between machines that waiting must tolerate.
+const SKEW: i64 = 600
+const POLL_SECONDS: i64 = 10
+const FETCH_LIMIT: u64 = 500
+
+const USAGE: str = """
+    usage:
+      mp trust NAME [CODE]     connect with someone, after you approve a pop-up
+      mp send NAME < FILE      send a markdown message
+      mp inbox [--wait]        print new messages; --wait blocks until one arrives
+      mp skill                 print the skill that teaches agents to use mp
+
+    new here? tell your agent: run `mp skill` and install it
+    """
+/// Installs `mp` when needed, then runs it with the arguments that follow.
+const INSTALL: str = "curl -fsSL https://github.com/chenhunghan/meat-proxy/releases/latest/download/install.sh | sh -s --"
+const SKILL_HINT: str = "Agents: run `mp skill` to learn mp, and install it as a skill if you have not.\n"
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { mp.store.Stop } {
+    let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail mp.store.Stop { why: "the system gave no randomness" } }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { mp.store.Stop } {
+    std.sys.Stdio.write_out(text) catch { e => fail mp.store.io_stop(e) }
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn status(home: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { mp.store.Stop } {
+    let out = "contacts:\n"
+    let contacts = mp.store.contacts(home)?
+    let invites = mp.store.invites(home, unix_now())?
+    if contacts.is_empty() && invites.is_empty() { out.push("  none yet\n") }
+    for c in contacts { out.push("  ${c.name}\n") }
+    for i in invites { out.push("  ${i.name} (has not run your line yet)\n") }
+    print("$out\n$USAGE\n")?
+}
+
+/// `mp trust NAME`: approve someone and get the line to send them.
+priv fn invite(home: str, me: [u8; 32], name: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { mp.store.Stop } {
+    mp.store.check_name(name)?
+    let contacts = mp.store.contacts(home)?
+    let replaces = contacts.find_index { c => c.name == name }.is_some()
+    approve_or_stop(mp.approve.Ask.trust(name, replaces, .None))?
+    let bytes = random32()?
+    let code: [u8; 16] = [0u8; 16]
+    for i in 0..16 { code[i] = bytes[i] }
+    let now = unix_now()
+    std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { mp.store.save_invite(home, name, code, now)? } catch {
+        std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
+        mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
+    }
+    let line = "$INSTALL trust ${mp.store.own_name()} ${mp.store.invite_word(std.crypto.x25519_public(me), code)}"
+    print("Send this line to $name privately. It works once, for 7 days:\n\n  $line\n\nYou are connected as soon as $name runs it.\n$SKILL_HINT")?
+}
+
+/// `mp trust NAME CODE`: approve the person whose line this is, and answer them.
+priv fn join(home: str, me: [u8; 32], name: str, code: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { mp.store.Stop } {
+    mp.store.check_name(name)?
+    let from = mp.store.parse_invite_word(code)?
+    let known = false
+    let replaces = false
+    let old_name: Option<str> = .None
+    for c in mp.store.contacts(home)? {
+        let same = std.bytes.eq(c.key, from.key)
+        if c.name == name { if same { known = true } else { replaces = true } }
+        if c.name != name && same { old_name = .Some(c.name.clone()) }
+    }
+    if !known {
+        approve_or_stop(mp.approve.Ask.trust(name, replaces, old_name))?
+        std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { mp.store.save_contact(home, name, from.key)? } catch {
+            std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
+            mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
+        }
+    }
+    let _ = post(me, name, from.key, .Hello, std.enc.hex_str(from.code))?
+    print("connected to $name\n$SKILL_HINT")?
+}
+
+priv fn approve_or_stop(ask: mp.approve.Ask) needs { std.sys.Process, std.sys.Env } fails { mp.store.Stop } {
+    if !mp.approve.approve(ask)? { fail mp.store.Stop { why: "not approved, so nothing changed" } }
+}
+
+priv fn read_message() -> str needs { std.sys.Stdio } fails { mp.store.Stop } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch { e => fail mp.store.io_stop(e) }
+        if n == 0 { break }
+        if buf.len() > mp.message.MAX_TEXT { fail mp.store.Stop { why: "the message is over 32 KB; send only the parts that matter" } }
+    }
+    let text = buf.to_str() catch { std.Malformed { .. } => fail mp.store.Stop { why: "the message is not UTF-8 text" } }
+    if text.trim().is_empty() { fail mp.store.Stop { why: "the message is empty; pass markdown on standard input" } }
+    text
+}
+
+priv fn relay_why(e: mp.nostr.RelayError) -> str {
+    match e {
+        .Connection(why) => why.clone()
+        .Rejected(why) => "refused: $why"
+        .Timeout => "timed out"
+    }
+}
+
+/// Seals and publishes one message; returns how many relays took it.
+priv fn post(me: [u8; 32], name: str, to: [u8; 32], kind: mp.message.Kind, text: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { mp.store.Stop } {
+    let now = unix_now()
+    let event = try {
+        let content = mp.message.wrap(me, to, random32()?, now, kind, text)?
+        mp.nostr.Event.signed(random32()?, random32()?, now, now + KEEP, mp.message.mailbox(to), content)?
+    } catch {
+        mp.sealed.Unreadable {} => fail mp.store.Stop { why: "the code of $name is not usable" }
+        mp.schnorr.BadKey {} => fail mp.store.Stop { why: "could not sign the message; try again" }
+        mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
+    }
+    let results: Vec<str> = std.tasks.par_map(RELAYS) { relay =>
+        try { mp.relay.publish(relay, event)?; "" } catch { e => "\n  $relay: ${relay_why(e)}" }
+    }
+    let accepted: u64 = 0
+    let errors: str = ""
+    for r in results { if r.is_empty() { accepted += 1 } else { errors.push(r) } }
+    if accepted == 0 { fail mp.store.Stop { why: "no relay could be reached, so nothing was sent; run the same command again$errors" } }
+    accepted
+}
+
+priv fn send(home: str, me: [u8; 32], name: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { mp.store.Stop } {
+    let invites = mp.store.invites(home, unix_now())?
+    let waiting = invites.find_index { i => i.name == name }.is_some()
+    if waiting {
+        // They may have run the line since; pick up their answer before sending.
+        let got = fetch_all(me, all_since())
+        let _ = locked_accept(home, me, got.contents)?
+    }
+    let contacts = mp.store.contacts(home)?
+    let .Some(at) = contacts.find_index { c => c.name == name } else {
+        let why = if waiting { "$name has not run the line you sent them yet" } else { "$name is not a contact; your user can connect with: mp trust $name" }
+        fail mp.store.Stop { why }
+    }
+    let accepted = post(me, name, contacts[at].key, .Text, read_message()?)?
+    print("sent to $name ($accepted of ${RELAYS.len()} relays)\n")?
+}
+
+/// Makes contacts of the people who answered your invitations; returns their names.
+priv fn accept_hellos(home: str, me: [u8; 32], contents: Vec<str>, now: i64) -> Vec<str>
+    needs { std.sys.Fs } fails { mp.store.Stop } {
+    let names: Vec<str> = []
+    if mp.store.invites(home, now)?.is_empty() { return names }
+    for content in contents {
+        if mp.message.unwrap(me, content) is .Some(m) && m.kind == mp.message.Kind.Hello {
+            let code = std.enc.hex_decode_vec(m.text) catch { std.Malformed { .. } => [] }
+            if code.len() == 16 && mp.store.accept(home, m.sender, code, now)? is .Some(name) { names.push(name.clone()) }
+        }
+    }
+    names
+}
+
+priv fn locked_accept(home: str, me: [u8; 32], contents: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { mp.store.Stop } {
+    let now = unix_now()
+    std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { accept_hellos(home, me, contents, now)? } catch {
+        std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
+        mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
+    }
+}
+
+/// Prints messages from contacts not shown before; returns how many.
+priv fn show_new(home: str, me: [u8; 32], contents: Vec<str>) -> u64
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { mp.store.Stop } {
+    let contacts = mp.store.contacts(home)?
+    let seen = mp.store.seen(home)?
+    let fresh: Vec<mp.message.Message> = []
+    for content in contents {
+        if mp.message.unwrap(me, content) is .Some(m) && m.kind == mp.message.Kind.Text {
+            // Strangers stay unseen, so their messages appear if you trust them later.
+            let known = contacts.find_index { c => std.bytes.eq(c.key, m.sender) }
+            if known.is_some() && seen.insert(m.id.clone()) { fresh.push(m.clone()) }
+        }
+    }
+    fresh.sort_by { a, b => a.sent_at.cmp(b.sent_at) }
+    for m in fresh {
+        let .Some(at) = contacts.find_index { c => std.bytes.eq(c.key, m.sender) } else { continue }
+        let nonce = std.enc.hex_str(random32()?[0..8])
+        print("${mp.message.render(m, contacts[at].name, nonce)}\n")?
+        mp.store.mark_seen(home, "${m.id}\n")?
+    }
+    fresh.len()
+}
+
+priv struct Fetched { contents: Vec<str>, error: str }
+
+priv struct Mail { contents: Vec<str>, reached: Vec<bool>, errors: str }
+
+/// Per relay, the oldest message worth reading.
+priv fn all_since() -> Vec<i64> needs { std.sys.Clock } {
+    let since: Vec<i64> = []
+    for _ in RELAYS { since.push(unix_now() - KEEP - DAY) }
+    since
+}
+
+priv fn fetch_all(me: [u8; 32], since: Vec<i64>) -> Mail
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let mailbox = mp.message.mailbox(std.crypto.x25519_public(me))
+    let order: Vec<u64> = []
+    for i in 0..RELAYS.len() { order.push(i) }
+    let results: Vec<Fetched> = std.tasks.par_map(order) { i =>
+        try { Fetched { contents: mp.relay.fetch(RELAYS[i], mailbox, since[i], FETCH_LIMIT)?, error: "" } }
+        catch { e => Fetched { contents: [], error: "\n  ${RELAYS[i]}: ${relay_why(e)}" } }
+    }
+    let mail = Mail { contents: [], reached: [], errors: "" }
+    for r in results {
+        mail.reached.push(r.error.is_empty())
+        mail.errors.push(r.error)
+        for c in r.contents { mail.contents.push(c.clone()) }
+    }
+    mail
+}
+
+priv fn inbox(home: str, me: [u8; 32], wait: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { mp.store.Stop } {
+    // One starting point per relay, so a relay that was down is read in full once it is back.
+    let since = all_since()
+    let warned = false
+    loop {
+        let started = unix_now()
+        let mail = fetch_all(me, since)
+        for i in 0..RELAYS.len() { if mail.reached[i] { since[i] = started - SKEW } }
+        let joined = locked_accept(home, me, mail.contents)?
+        for name in joined { print("${mp.message.ICON} $name is connected\n\n")? }
+        let shown = std.sys.Fs.with_lock(mp.store.lock_path(home), .Exclusive) { show_new(home, me, mail.contents)? } catch {
+            std.sys.IoError { kind, path } => fail mp.store.io_stop(std.sys.IoError { kind, path: path.clone() })
+            mp.store.Stop { why } => fail mp.store.Stop { why: why.clone() }
+        }
+        if shown > 0 || joined.len() > 0 { return }
+        let reached = mail.reached.contains(true)
+        if !wait {
+            if !reached { fail mp.store.Stop { why: "no relay could be reached${mail.errors}" } }
+            return print("no new messages\n")?
+        }
+        if !reached && !warned {
+            std.sys.Stdio.eprintln("${mp.message.ICON} no relay could be reached; still trying${mail.errors}")
+            warned = true
+        }
+        std.sys.Clock.sleep(std.time.seconds(POLL_SECONDS))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let command = if args.len() > 0 { args[0].clone() } else { "" }
+        try {
+            if command == "skill" && args.len() == 1 {
+                print(SKILL)?
+                return 0
+            }
+            let usage_ok = match command {
+                "" => true
+                "trust" => args.len() == 2 || args.len() == 3
+                "send" => args.len() == 2
+                "inbox" => args.len() == 1 || (args.len() == 2 && args[1] == "--wait")
+                _ => false
+            }
+            if !usage_ok {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+            let home = mp.store.open_home()?
+            let me = mp.store.secret_key(home)?
+            match command {
+                "trust" => { if args.len() == 2 { invite(home, me, args[1])? } else { join(home, me, args[1], args[2])? } }
+                "send" => send(home, me, args[1])?
+                "inbox" => inbox(home, me, args.len() == 2)?
+                _ => status(home)?
+            }
+            0
+        } catch {
+            mp.store.Stop { why } => {
+                std.sys.Stdio.eprintln("${mp.message.ICON} $why")
+                1
+            }
+        }
+    }
+}

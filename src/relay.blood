@@ -1,0 +1,63 @@
+/// Talks to one relay over a WebSocket.
+namespace mp.relay
+
+const TIMEOUT_MS: u64 = 15_000
+
+priv fn failed(e: http.WsConnError) -> mp.nostr.RelayError { .Connection(std.text.show(e)) }
+
+priv fn connect(url: str) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { mp.nostr.RelayError } {
+    http.WsConn.connect(url, [], .None, http.WsDialConfig {}) catch { e => fail failed(e) }
+}
+
+/// The next relay message, skipping pings and other control events.
+priv fn next(mut conn: http.WsConn, deadline: u64) -> mp.nostr.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { mp.nostr.RelayError } {
+    loop {
+        if std.sys.Clock.now() >= deadline { fail .Timeout }
+        let event = conn.next_event(deadline) catch { e => fail failed(e) }
+        match event {
+            .Some(.Message(.Text(text))) => return mp.nostr.Reply.parse(text)
+            .Some(.Closed(_)) => fail .Connection("relay closed the connection")
+            .None => fail .Connection("relay closed the connection")
+            .Some(_) => {}
+        }
+    }
+}
+
+/// Publishes `event` and waits until the relay accepts it.
+pub fn publish(url: str, event: mp.nostr.Event)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { mp.nostr.RelayError } {
+    let conn = connect(url)?
+    defer http.WsConn.abort(move conn)
+    let deadline = http.read_deadline(std.sys.Clock.now(), TIMEOUT_MS)
+    conn.send_text(mp.nostr.publish_text(event), deadline) catch { e => fail failed(e) }
+    loop {
+        if next(mut conn, deadline)? is .Ok { id, accepted, why } && id == event.id {
+            if !accepted { fail .Rejected(why.clone()) }
+            return
+        }
+    }
+}
+
+/// The contents of the newest stored events in `mailbox` made after `since`, up to `limit`.
+pub fn fetch(url: str, mailbox: str, since: i64, limit: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { mp.nostr.RelayError } {
+    let conn = connect(url)?
+    defer http.WsConn.abort(move conn)
+    let deadline = http.read_deadline(std.sys.Clock.now(), TIMEOUT_MS)
+    conn.send_text(mp.nostr.fetch_text("mp", mailbox, since, limit), deadline) catch { e => fail failed(e) }
+    let out: Vec<str> = []
+    loop {
+        match next(mut conn, deadline)? {
+            .Event { content, .. } => { if out.len() < limit { out.push(content.clone()) } }
+            .EndOfStored(_) => return out
+            .Closed { why, .. } => fail .Rejected(why.clone())
+            _ => {}
+        }
+    }
+}

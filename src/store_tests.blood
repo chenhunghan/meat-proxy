@@ -1,0 +1,90 @@
+namespace mp.store
+
+test "invite codes round trip and catch typos" {
+    let key: [u8; 32] = [9u8; 32]
+    let code: [u8; 16] = [7u8; 16]
+    let text = invite_word(key, code)
+    let back = parse_invite_word(text)?
+    assert std.bytes.eq(back.key, key) && std.bytes.eq(back.code, code)
+    for i in 0..text.len() {
+        let bytes = std.bytes.of_str(text)
+        bytes[i] = if bytes[i] == 'a' { 'b' } else { 'a' }
+        assert (try parse_invite_word(std.text.from_utf8(bytes)?)).is_err()
+    }
+    assert (try parse_invite_word(text[0..60])).is_err()
+    for bad in ["", "mp1", "bob", word(key), "mp1aaaa"] { assert (try parse_invite_word(bad)).is_err() }
+}
+
+test "an invitation is answered once, by its code, before it expires" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let old: [u8; 16] = [1u8; 16]
+        let code: [u8; 16] = [2u8; 16]
+        let wrong: [u8; 16] = [3u8; 16]
+        let bob: [u8; 32] = [4u8; 32]
+        let eve: [u8; 32] = [5u8; 32]
+        save_invite("/h", "bob", old, 100)?
+        save_invite("/h", "bob", code, 100)?
+        assert invites("/h", 100)?.len() == 1
+        assert accept("/h", eve, wrong, 101)?.is_none()
+        assert accept("/h", eve, old, 101)?.is_none()
+        assert accept("/h", eve, code, 100 + INVITE_SECONDS)?.is_none()
+        assert contacts("/h")?.is_empty()
+        assert accept("/h", bob, code, 101)? == Option<str>.Some("bob")
+        assert accept("/h", eve, code, 102)?.is_none()
+        let all = contacts("/h")?
+        assert all.len() == 1 && std.bytes.eq(all[0].key, bob)
+    }
+}
+
+test "your own name comes from your login" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("USER", "A. Lice-99")
+        assert own_name() == "alice99"
+        std.sys.Env.TestControl.set("USER", "---")
+        assert own_name() == "friend"
+    }
+}
+
+test "names stay plain" {
+    check_name("bob-2")?
+    for bad in ["", "Bob", "a b", "-x", "a/b", "a\nb", "bób", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        assert (try check_name(bad)).is_err()
+    }
+}
+
+test "the key is made once and a damaged key is never replaced" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/h")?
+        let first = secret_key("/h")?
+        assert std.bytes.eq(secret_key("/h")?, first)
+        std.sys.write_text("/h/key", "oops\n")?
+        assert (try secret_key("/h")).is_err()
+        assert std.sys.Fs.read_text("/h/key")? == "oops\n"
+    }
+}
+
+test "saving a contact replaces the same name or address" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let one: [u8; 32] = [1u8; 32]
+        let two: [u8; 32] = [2u8; 32]
+        assert contacts("/h")?.len() == 0
+        save_contact("/h", "bob", one)?
+        save_contact("/h", "bob", two)?
+        assert contacts("/h")?.len() == 1
+        save_contact("/h", "robert", two)?
+        let all = contacts("/h")?
+        assert all.len() == 1 && all[0].name == "robert" && std.bytes.eq(all[0].key, two)
+    }
+}
+
+test "seen messages are remembered" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        mark_seen("/h", "aa\n")?
+        mark_seen("/h", "bb\n")?
+        let ids = seen("/h")?
+        assert ids.contains("aa") && ids.contains("bb") && ids.len() == 2
+    }
+}
