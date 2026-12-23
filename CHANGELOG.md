@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/chenhunghan/meat-proxy/compare/v0.2.0...v0.3.0) (2026-12-23)
+
+
+### Features
+
+* make the invitation a message for the other person's agent ([a362cc4](https://github.com/chenhunghan/meat-proxy/commit/a362cc4dd99b8c9f0d0c7acf69f27e133afa4f1e))
+
 ## [0.2.0](https://github.com/chenhunghan/meat-proxy/compare/v0.1.1...v0.2.0) (2026-12-23)
 
 
